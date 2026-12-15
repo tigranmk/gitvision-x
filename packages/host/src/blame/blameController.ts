@@ -83,7 +83,10 @@ export class BlameController implements vscode.Disposable {
       ...this.heat,
       this.statusItem,
       vscode.window.onDidChangeVisibleTextEditors(() => this.prefetchVisible()),
-      vscode.window.onDidChangeActiveTextEditor(() => this.schedule()),
+      vscode.window.onDidChangeActiveTextEditor(() => {
+        this.refreshHeatmaps();
+        this.schedule();
+      }),
       vscode.window.onDidChangeTextEditorSelection((e) => {
         if (e.textEditor === vscode.window.activeTextEditor) this.schedule();
       }),
