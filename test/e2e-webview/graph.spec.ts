@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { FIXTURES, openGraph, pixelAt, timeFromDelivery, type Harness } from './harness';
 
 /** The toolbar above the rows: 28 px + a 1 px border. */
@@ -138,14 +138,20 @@ test('editor → graph sync scrolls to the commit, pulses it and outlines the li
   await expect(page.locator('.row.synced')).toHaveCount(0);
 });
 
+/** Picks from the toolbar's filter, by the option's exact text. */
+async function show(page: Page, label: string) {
+  await page.getByLabel('Commits shown').click();
+  await page.locator('#filter-options').getByRole('option', { name: label, exact: true }).click();
+  await expect(page.locator('#filter-options')).toHaveCount(0);
+}
+
 test('filters to the current branch or the active file, and keeps the choice', async ({ page }) => {
   h = await openGraph(page, 'small');
   const subjects = page.locator('[role=option] .subject');
   await expect(subjects).toHaveCount(5);
-  const filter = page.getByLabel('Commits shown');
 
   // Current branch (main) has every commit: the feature branch is merged. Check out feature instead.
-  await filter.selectOption('branch');
+  await show(page, 'Current branch');
   await expect(subjects).toHaveCount(5);
   execFileSync('git', ['checkout', '-q', 'feature'], { cwd: h.root });
   h.host.emit('graph.refresh', { root: h.root });
@@ -153,7 +159,7 @@ test('filters to the current branch or the active file, and keeps the choice', a
   execFileSync('git', ['checkout', '-q', 'main'], { cwd: h.root });
 
   // Active file: only commits touching it, following the editor.
-  await filter.selectOption('file');
+  await show(page, 'Active file');
   await expect(page.locator('.message')).toContainText('Open a file');
   h.host.emit('graph.activeFile', { root: h.root, path: 'src/app.ts' });
   await expect(subjects).toHaveText(['tweak app', 'initial']);
@@ -176,9 +182,9 @@ test('filters to a chosen branch, follows its tip, and falls back to all when it
     const filter = page.getByLabel('Commits shown');
 
     // Without checking it out: the branch's history while main stays HEAD.
-    await filter.selectOption({ label: 'e2e-pick' });
+    await show(page, 'e2e-pick');
     await expect(subjects).toHaveText(['feature work', 'tweak app', 'initial']);
-    await expect(filter).toHaveValue('ref:refs/heads/e2e-pick');
+    await expect(filter).toHaveText('e2e-pick');
 
     // Moving the branch (no new commits) moves the view.
     execFileSync('git', ['branch', '-f', 'e2e-pick', 'feature~1'], { cwd });
@@ -188,10 +194,67 @@ test('filters to a chosen branch, follows its tip, and falls back to all when it
     // Deleted: back to all branches.
     execFileSync('git', ['branch', '-D', 'e2e-pick'], { cwd });
     h.host.emit('graph.refresh', { root: h.root });
-    await expect(filter).toHaveValue('all');
+    await expect(filter).toHaveText('All branches');
     await expect(subjects).toHaveCount(5);
   } finally {
     spawnSync('git', ['branch', '-D', 'e2e-pick'], { cwd, stdio: 'ignore' }); // when a step above failed
+  }
+});
+
+test('the branch filter is searchable, by keyboard too, with thousands of branches', async ({ page }) => {
+  const repo = copyOfSmall();
+  try {
+    const tip = repo.git('rev-parse', 'feature');
+    const lines = Array.from({ length: 3000 }, (_, i) => `create refs/heads/team/ticket-${String(i).padStart(4, '0')} ${tip}\n`);
+    execFileSync('git', ['update-ref', '--stdin'], { cwd: path.join(FIXTURES, repo.fixture), input: lines.join('') });
+    h = await openGraph(page, repo.fixture);
+    const subjects = page.locator('[role=option] .subject');
+    await expect(subjects).toHaveCount(5);
+    const filter = page.getByLabel('Commits shown');
+    const input = page.getByRole('combobox', { name: 'Search branches' });
+    const options = page.locator('#filter-options [role=option]');
+    await filter.focus();
+    await page.keyboard.press('Enter');
+    await expect(input).toBeFocused();
+    await expect(options).toHaveCount(200);
+    await expect(page.locator('.popup .note')).toContainText('Type to narrow the list');
+    await page.screenshot({ path: 'test-results/graph-branch-filter.png' });
+
+    // `/` is text here, not the commit search. Words match in any order.
+    await page.keyboard.type('team/ 2999');
+    await expect(options).toHaveText(['team/ticket-2999']);
+    await input.fill('no such branch');
+    await expect(page.locator('.popup .note')).toHaveText('No matching branches');
+    await page.keyboard.press('Enter'); // nothing to pick
+    await expect(input).toBeFocused();
+
+    // Escape closes without changing anything, and gives focus back.
+    await page.keyboard.press('Escape');
+    await expect(input).toHaveCount(0);
+    await expect(filter).toBeFocused();
+    await expect(filter).toHaveText('All branches');
+
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.type('FEAT');
+    await page.keyboard.press('Enter');
+    await expect(filter).toHaveText('feature');
+    await expect(subjects).toHaveText(['feature work', 'tweak app', 'initial']);
+
+    // Reopened: the choice is marked and active. Arrows move; a click elsewhere closes.
+    await filter.click();
+    await expect(options.and(page.locator('[aria-selected=true]'))).toHaveText('feature');
+    await expect(options.and(page.locator('.active'))).toHaveText('feature');
+    await page.keyboard.press('ArrowUp');
+    await expect(options.and(page.locator('.active'))).toHaveText('Active file');
+    await filter.click();
+    await expect(input).toHaveCount(0);
+    await filter.click();
+    const popup = (await page.locator('.popup').boundingBox())!;
+    await page.mouse.click(popup.x + popup.width + 40, popup.y + 20); // the popup covers the first rows' left part
+    await expect(input).toHaveCount(0);
+    await expect(filter).toHaveText('feature');
+  } finally {
+    repo.remove();
   }
 });
 
@@ -456,7 +519,7 @@ test('a switch moves the HEAD label at once, and never blanks the rows', async (
     expect(h.requests.length).toBe(sent);
 
     // Current branch: the rows are replaced in place.
-    await page.getByLabel('Commits shown').selectOption('branch');
+    await show(page, 'Current branch');
     await expect(page.locator('[role=option] .subject')).toHaveText(['feature work', 'tweak app', 'initial']);
     await page.evaluate(() => ((window as unknown as { __blank: number }).__blank = 0));
     repo.git('checkout', '-q', 'main');

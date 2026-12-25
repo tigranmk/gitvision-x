@@ -14,6 +14,7 @@
   the graph switches too.
 - **Uncommitted changes in the graph:** stage, unstage, discard and stash, open side-by-side diffs, and apply, pop
   or drop stashes. **Stash Changes** is also in the Source Control title bar.
+- **Graph:** the branch filter has a search box, for repositories with many branches.
 - **Graph:** one-click check out, cherry-pick and revert buttons on the commit you point at.
 - Fixed: after a rebase or amend, blame could keep crediting the replaced commit.
 - Fixed: the empty line at the end of a file no longer says **Not committed yet**.

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { LANE_COLORS, PENDING_SHA, relativeTime, type GraphRef, type GraphRefs, type GraphState, type GraphSync, type GraphView, type WorkingTree } from '@gvx/protocol';
+  import BranchFilter from './BranchFilter.svelte';
+  import { refFilter, type Filter } from './branchFilter';
   import ConflictMap from './ConflictMap.svelte';
   import Details from './Details.svelte';
   import { readTheme, watchTheme, type CanvasTheme } from '@gvx/ui-tokens';
@@ -14,8 +16,6 @@
 
   let { rpc }: { rpc: HostRpc } = $props();
 
-  /** `ref:<full ref name>` shows one branch's history. */
-  type Filter = 'all' | 'branch' | 'file' | `ref:refs/${string}`;
   const saved = (vscodeApi.getState() ?? {}) as { filter?: Filter };
 
   let graph = $state<GraphState>({ root: null, total: 0, userEmail: null, sync: null, activeFile: null, conflict: null });
@@ -60,17 +60,10 @@
     return m;
   });
   const isHead = (r: GraphRef) => r.kind === 'branch' && r.name === refs?.head.branch;
-  const refFilter = (r: GraphRef): Filter => `ref:refs/${r.kind === 'branch' ? 'heads' : 'remotes'}/${r.name}`;
   /** The last refs seen: kept while a view reloads (which clears `refs`), so the filter's options stay put. */
   let lastRefs = $state.raw<GraphRef[]>([]);
   $effect(() => {
     if (refs) lastRefs = refs.refs;
-  });
-  /** Branches the filter can show, by kind and name. */
-  const branchChoices = $derived.by(() => {
-    const byName = (a: GraphRef, b: GraphRef) => a.name.localeCompare(b.name);
-    const all = lastRefs;
-    return { local: all.filter((r) => r.kind === 'branch').sort(byName), remote: all.filter((r) => r.kind === 'remote').sort(byName) };
   });
   // A shown branch that was deleted (or renamed) falls back to all branches.
   $effect(() => {
@@ -674,25 +667,7 @@
 <div class="graph" data-renderer={renderer?.kind}>
  <div class="list">
   <div class="toolbar">
-    <label class="filter">
-      <span class="visually-hidden">Show</span>
-      <select value={filter} onchange={(e) => setFilter((e.currentTarget as HTMLSelectElement).value as Filter)} aria-label="Commits shown">
-        <option value="all">All branches</option>
-        <option value="branch">Current branch</option>
-        <option value="file">Active file</option>
-        {#if branchChoices.local.length}
-          <optgroup label="Branch">
-            {#each branchChoices.local as r (r.name)}<option value={refFilter(r)}>{r.name}</option>{/each}
-          </optgroup>
-        {/if}
-        {#if branchChoices.remote.length}
-          <optgroup label="Remote branch">
-            {#each branchChoices.remote as r (r.name)}<option value={refFilter(r)}>{r.name}</option>{/each}
-          </optgroup>
-        {/if}
-        {#if filter.startsWith('ref:') && !lastRefs.length}<option value={filter}>{filter.replace(/^ref:refs\/(heads|remotes)\//, '')}</option>{/if}
-      </select>
-    </label>
+    <BranchFilter value={filter} refs={lastRefs} onChange={setFilter} />
     {#if filter === 'file' && graph.activeFile}<span class="scope" title={graph.activeFile}>{graph.activeFile}</span>{/if}
     <span class="spacer"></span>
     {#if treeTitle || selected === WORKING_TREE}
@@ -874,24 +849,6 @@
     border-bottom: 1px solid var(--gvx-border);
     flex: none;
   }
-  .toolbar select {
-    background: var(--vscode-dropdown-background, var(--gvx-surface));
-    color: var(--vscode-dropdown-foreground, var(--gvx-text));
-    border: 1px solid var(--vscode-dropdown-border, var(--gvx-border));
-    border-radius: var(--gvx-radius);
-    font: inherit;
-    padding: 1px 4px;
-    /* A select is as wide as its longest option; with every branch listed, one long name would stretch it across the toolbar. */
-    max-width: 220px;
-    min-width: 0;
-    text-overflow: ellipsis;
-  }
-  .toolbar .filter {
-    display: flex;
-    min-width: 0;
-    flex: 0 1 auto;
-  }
-  .toolbar select:focus-visible,
   .toolbar button:focus-visible {
     outline: 1px solid var(--gvx-focus);
     outline-offset: -1px;
@@ -948,13 +905,6 @@
   }
   .toolbar button.icon:hover {
     background: var(--gvx-hover);
-  }
-  .visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
   }
   .graph :global(.details) {
     flex: 0 0 40%;
