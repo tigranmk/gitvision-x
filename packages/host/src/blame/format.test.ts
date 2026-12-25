@@ -26,6 +26,7 @@ const blame: BlameResult & { complete: boolean } = {
   lineFile: Uint32Array.from([0, 0, 1, 0]),
   files: ['src/a.ts', 'src/old.ts'],
   source: 'git',
+  ignoreRevs: '',
   cacheHit: false,
 };
 

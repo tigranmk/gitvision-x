@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { IndexStats } from '@gvx/protocol';
 import type { WorkerPool } from '@gvx/git-engine';
-import { RepoSession } from './repoSession';
+import { RepoSession, type HeadMove } from './repoSession';
 
 export interface RepoFile {
   session: RepoSession;
@@ -17,6 +17,8 @@ export class RepoRegistry implements vscode.Disposable {
   private readonly _onDidOpen = new vscode.EventEmitter<RepoSession>();
   private readonly _onDidClose = new vscode.EventEmitter<RepoSession>();
   private readonly _onDidSync = new vscode.EventEmitter<{ session: RepoSession; stats: IndexStats }>();
+  private readonly _onDidMoveHead = new vscode.EventEmitter<HeadMove & { session: RepoSession }>();
+  readonly onDidMoveHead = this._onDidMoveHead.event;
   readonly onDidOpen = this._onDidOpen.event;
   readonly onDidClose = this._onDidClose.event;
   readonly onDidSync = this._onDidSync.event;
@@ -37,6 +39,7 @@ export class RepoRegistry implements vscode.Disposable {
     const session = new RepoSession(info, this.pool, this.storageDir, this.log);
     this.sessions.set(info.root, session);
     session.onDidSync((stats) => this._onDidSync.fire({ session, stats }));
+    session.onDidMoveHead((move) => this._onDidMoveHead.fire({ session, ...move }));
     this._onDidOpen.fire(session);
     await session.sync();
   }
@@ -75,6 +78,7 @@ export class RepoRegistry implements vscode.Disposable {
     this._onDidOpen.dispose();
     this._onDidClose.dispose();
     this._onDidSync.dispose();
+    this._onDidMoveHead.dispose();
   }
 }
 

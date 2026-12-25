@@ -37,10 +37,21 @@ export class IndexStore {
     return this.repos.get(root)?.table;
   }
 
-  /** Null while the repo's index is not loaded in this worker. */
-  contains(root: string, shas: string[]): boolean[] | null {
+  /** The last history asked for with contains(from): one HEAD is asked about once per open file. */
+  private history: { table: LogTable; from: string; rows: Uint8Array } | null = null;
+
+  /** Null while the repo's index is not loaded in this worker, or does not have `from` yet. */
+  contains(root: string, shas: string[], from?: string): boolean[] | null {
     const table = this.repos.get(root)?.table;
-    return table ? shas.map((s) => table.rowOf(s) !== undefined) : null;
+    if (!table) return null;
+    if (from === undefined) return shas.map((s) => table.rowOf(s) !== undefined);
+    if (this.history?.table !== table || this.history.from !== from) {
+      const row = table.rowOf(from);
+      if (row === undefined) return null;
+      this.history = { table, from, rows: table.reachable(row) };
+    }
+    const { rows } = this.history;
+    return shas.map((s) => rows[table.rowOf(s) ?? -1] === 1);
   }
 
   stats(root: string): IndexStats | null {

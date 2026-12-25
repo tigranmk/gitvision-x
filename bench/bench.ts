@@ -9,6 +9,7 @@ import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { WorkerPool } from '@gvx/git-engine';
+import type { GraphView } from '@gvx/protocol';
 
 const ROOT = path.resolve(__dirname, '..');
 const BIG = path.join(ROOT, 'test/fixtures/repos/big-100k');
@@ -260,6 +261,29 @@ async function main() {
       if (b.source !== 'memory') throw new Error(`expected memory, got ${b.source}`);
     }, 16);
     blamePool.dispose();
+
+    // Switching branches: HEAD from files, then one git process to compare every open file (20 here).
+    const switchPool = await blameWorkerPool();
+    await switchPool.request('repo.head', { root }, { affinity: root });
+    await measure('switch: read HEAD (no git process)', 20, async () => {
+      await switchPool.request('repo.head', { root }, { affinity: root });
+    }, 16);
+    const older = git('rev-list', '--first-parent', '-n', '10', 'HEAD').split('\n');
+    await measure('switch: compare 20 open files with the new HEAD', older.length, async (i) => {
+      const { blobs } = await switchPool.request('blame.blobs', { root, commit: older[i]!, paths: files }, { affinity: root });
+      if (!blobs.every(Boolean)) throw new Error('expected every file to exist');
+    }, 50);
+    switchPool.dispose();
+    const viewPool = newPool();
+    await viewPool.request('index.sync', { root, storageDir: storage('warm') }, { affinity: root });
+    const branch = git('for-each-ref', '--format=%(refname)', '--count=1', 'refs/heads');
+    const branchPage = (view: GraphView) => viewPool.request('graph.page', { root, view, start: 0, count: PAGE }, { affinity: root });
+    await branchPage({ kind: 'ref', ref: branch });
+    await branchPage({ kind: 'all' });
+    await measure('switch: back to a branch view seen before, 100k commits', 10, async () => {
+      await branchPage({ kind: 'ref', ref: branch });
+    }, 16);
+    viewPool.dispose();
 
     const busyPool = await blameWorkerPool();
     const indexing = busyPool.request('index.sync', { root, storageDir: storage('busy'), full: true }, { affinity: root });

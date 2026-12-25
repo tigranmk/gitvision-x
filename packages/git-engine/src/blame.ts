@@ -15,7 +15,8 @@ import { BlameStreamParser, type ParsedBlame } from './blameParser';
 import type { Git } from './git';
 import { mapLines, splitLines } from './lineDiff';
 import { LruCache } from './lru';
-import { readHeadSha, resolveRepo } from './repo';
+import { readHead, recentBranches } from './head';
+import { readHeadSha, readRefSha, resolveRepo } from './repo';
 
 const CACHE_BYTES = 64 * 1024 * 1024;
 const BLOB_CACHE_BYTES = 32 * 1024 * 1024;
@@ -34,10 +35,12 @@ export interface BlameOptions {
   force?: boolean;
   /** Enables the on-disk cache under <storageDir>/blame. */
   storageDir?: string;
-  /** Skip the disk cache for reading (the result is still written). */
+  /** Run git even if the result is cached, in memory or on disk (the new result replaces both). */
   noDiskCache?: boolean;
   onProgress?: (p: BlameProgress) => void;
 }
+
+const FULL_SHA = /^[0-9a-f]{40}$/;
 
 const codeError = (message: string, code: string) => Object.assign(new Error(message), { code });
 
@@ -59,7 +62,8 @@ export class BlameService {
     const { signal, force = false, storageDir, noDiskCache = false, onProgress } = opts;
     const info = await this.repo(root);
     // Pin HEAD to a commit so the cache key and the blame agree even if HEAD moves meanwhile.
-    const commit = (opts.rev ?? 'HEAD') === 'HEAD' && info ? await readHeadSha(info.gitDir, info.commonDir) : null;
+    const commit =
+      (opts.rev ?? 'HEAD') === 'HEAD' ? (info ? await readHeadSha(info.gitDir, info.commonDir) : null) : FULL_SHA.test(opts.rev!) ? opts.rev! : null;
     const rev = commit ?? opts.rev ?? 'HEAD';
     const ignore = await this.ignoreRevs(root, info, signal);
     if (ignore.missing) {
@@ -75,12 +79,14 @@ export class BlameService {
       rev,
       blobSha,
       source,
+      ignoreRevs: ignore.hash,
       cacheHit: source !== 'git',
     });
     const fromCaches = async (blobSha: string): Promise<BlameResult | null> => {
+      if (noDiskCache) return null;
       const hit = this.cache.get(memKey(blobSha));
       if (hit) return result(hit, blobSha, 'memory');
-      const stored = disk && !noDiskCache ? await disk.read(root, file, blobSha, ignore.hash) : null;
+      const stored = disk ? await disk.read(root, file, blobSha, ignore.hash) : null;
       if (!stored) return null;
       this.cache.set(memKey(blobSha), stored);
       return result(stored, blobSha, 'disk');
@@ -140,6 +146,59 @@ export class BlameService {
     } finally {
       signal?.removeEventListener('abort', forward);
     }
+  }
+
+  /** The blob of each path at `commit`, from the cache or one `cat-file --batch-check` for all the others. */
+  async blobsAt(root: string, commit: string, paths: string[], signal?: AbortSignal): Promise<{ blobs: (string | null)[]; ignoreRevs: string }> {
+    if (!FULL_SHA.test(commit)) throw codeError(`Not a full commit id: ${commit}`, 'invalid');
+    const key = (p: string) => `${root}\0${commit}\0${p}`;
+    const blobs = paths.map((p) => this.pathBlobs.get(key(p)) ?? null);
+    // One request per line: a path with a newline cannot be asked for, and reads as "not there".
+    const missing = paths.map((_, i) => i).filter((i) => !blobs[i] && !paths[i]!.includes('\n'));
+    const [out, ignore] = await Promise.all([
+      missing.length
+        ? this.git.text(['cat-file', '--batch-check'], { cwd: root, signal, input: missing.map((i) => `${commit}:${paths[i]!}\n`).join('') })
+        : '',
+      this.ignoreRevs(root, await this.repo(root), signal),
+    ]);
+    // Answers come in request order: "<sha> blob <size>", or "<request> missing".
+    const answers = out.split('\n');
+    missing.forEach((i, k) => {
+      const sha = /^([0-9a-f]{40}) blob \d+$/.exec(answers[k] ?? '')?.[1];
+      if (!sha) return;
+      blobs[i] = sha;
+      this.pathBlobs.set(key(paths[i]!), sha);
+    });
+    return { blobs, ignoreRevs: ignore.hash };
+  }
+
+  /**
+   * Blames `paths` at the tips of the branches checked out lately. One git at a time: this is background
+   * work. Files that are the same on that branch, or already cached, cost no blame.
+   */
+  async prefetchBranches(root: string, paths: string[], count: number, storageDir: string, signal?: AbortSignal): Promise<number> {
+    const info = await this.repo(root);
+    if (!info || !paths.length) return 0;
+    const head = await readHead(this.git, root, info, signal);
+    const tips = new Set<string>();
+    for (const name of await recentBranches(info.gitDir, head.branch)) {
+      if (tips.size === count) break;
+      const sha = await readRefSha(info.gitDir, info.commonDir, `refs/heads/${name}`);
+      if (sha && sha !== head.sha) tips.add(sha);
+    }
+    let blamed = 0;
+    for (const tip of tips) {
+      const { blobs } = await this.blobsAt(root, tip, paths, signal);
+      for (const [i, file] of paths.entries()) {
+        if (!blobs[i]) continue;
+        const r = await this.blame(root, file, { rev: tip, storageDir, signal }).catch((e: { code?: string }) => {
+          if (e.code === 'cancelled') throw e;
+          return null; // binary, too large…: not worth reporting for a branch nobody switched to
+        });
+        if (r?.source === 'git') blamed++;
+      }
+    }
+    return blamed;
   }
 
   async warm(root: string): Promise<void> {

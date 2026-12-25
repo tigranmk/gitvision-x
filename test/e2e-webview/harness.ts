@@ -76,6 +76,8 @@ export interface Harness {
   drops: GraphHostMethods['graph.dropBranch']['params'][];
   /** Conflict map actions the webview asked for ("open:path", "keep:path", "run:continue"…). */
   conflictCalls: string[];
+  /** Working tree, stash, switch and row-button requests, as [method, params]. */
+  actions: [string, unknown][];
   /** Commits the webview asked to open (Enter). */
   commitsOpened: string[];
   /** Roots the webview asked to fetch more history for. */
@@ -225,6 +227,7 @@ export async function openGraph(page: Page, fixture: string, opts: OpenOptions =
   const fetches: string[] = [];
   const commitsOpened: string[] = [];
   const conflictCalls: string[] = [];
+  const actions: Harness['actions'] = [];
   const openFiles: string[] = [];
   const { host, requests, cspViolations, pageErrors } = await loadWebview<GraphHostMethods, GraphHostEvents>(page, 'graph', (host) =>
     registerGraphMethods(host, {
@@ -238,6 +241,11 @@ export async function openGraph(page: Page, fixture: string, opts: OpenOptions =
     fetchMore: async (r) => void fetches.push(r),
       openCommit: async (_r, sha) => void commitsOpened.push(sha),
       conflictFile: async (_r, p, action) => void conflictCalls.push(`${action}:${p}`),
+      changeFiles: async (a) => void actions.push(['changeFiles', a]),
+      stash: async (a) => void actions.push(['stash', a]),
+      openChange: async (a) => void actions.push(['openChange', a]),
+      switchBranch: async (a) => void actions.push(['switchBranch', a]),
+      commitAction: async (a) => void actions.push(['commitAction', a]),
       conflictRun: async (_r, choice) => void conflictCalls.push(`run:${choice}`),
     }),
     opts,
@@ -256,6 +264,7 @@ export async function openGraph(page: Page, fixture: string, opts: OpenOptions =
     fetches,
     commitsOpened,
     conflictCalls,
+    actions,
     openFiles,
     requests,
     cspViolations,

@@ -74,6 +74,16 @@ export class GraphViews implements vscode.WebviewViewProvider, vscode.Disposable
         if (stats.mode !== 'unchanged') this.broadcast();
         else this.emit('graph.refresh', { root: stats.root }); // a checkout can move HEAD between existing tips
       }),
+      repos.onDidMoveHead(({ session, head, previous }) => {
+        if (previous && session.root === this.shown) this.emit('graph.head', { root: session.root, sha: head.sha, branch: head.branch });
+      }),
+      vscode.workspace.onDidSaveTextDocument((d) => {
+        const root = this.clients.size ? this.repos.fileOf(d.uri)?.session.root : undefined;
+        if (root && root === this.shown) this.emit('graph.workingTreeChanged', { root });
+      }),
+      actions.onDidWrite((root) => {
+        if (root === this.shown) this.emit('graph.workingTreeChanged', { root });
+      }),
       conflicts.store.onDidChange((r) => {
         if (r.root === this.shown) this.emit('graph.conflict', { root: r.root, conflict: this.conflictOf(r.root) });
       }),
@@ -162,6 +172,11 @@ export class GraphViews implements vscode.WebviewViewProvider, vscode.Disposable
       openCommit: (root, sha) => this.actions.openCommit(root, sha),
       conflictFile: (root, path, action) =>
         action === 'open' ? this.conflicts.controller.openFile(root, path) : this.conflicts.controller.resolveFile(root, path, action),
+      changeFiles: (a) => this.actions.changeFiles(a),
+      stash: (a) => this.actions.stash(a),
+      openChange: (a) => this.openChange(a),
+      switchBranch: (a) => this.actions.switchTo(a.root, a),
+      commitAction: ({ action, ...c }) => this.actions.commitAction(action, { webviewSection: 'commit', ...c }),
       conflictRun: (root, choice) => this.conflicts.controller.runOperation(root, choice),
     });
     this.clients.add(rpc);
@@ -298,6 +313,25 @@ export class GraphViews implements vscode.WebviewViewProvider, vscode.Disposable
     }
   }
 
+  /** An uncommitted change in the diff editor. git: URIs read the index at ref ''. */
+  async openChange({ root, file, staged }: GraphHostMethods['graph.openChange']['params']): Promise<void> {
+    const api = this.gitApi();
+    if (!api) return void vscode.window.showWarningMessage('GitVision needs the built-in Git extension to open diffs.');
+    const name = path.basename(file.path);
+    const working = vscode.Uri.file(path.join(root, file.path));
+    const open = (uri: vscode.Uri, title?: string) => vscode.commands.executeCommand('vscode.open', uri, { preview: true }, title);
+    const diff = (left: vscode.Uri, right: vscode.Uri, title: string) => vscode.commands.executeCommand('vscode.diff', left, right, title, { preview: true });
+    if (staged) {
+      const before = gitUri(api, root, file.oldPath ?? file.path, 'HEAD');
+      const after = gitUri(api, root, file.path, '');
+      if (file.status === 'A') await open(after, `${name} (staged, new file)`);
+      else if (file.status === 'D') await open(before, `${name} (staged, deleted)`);
+      else await diff(before, after, `${name} (staged)`);
+    } else if (file.status === '?' || file.status === 'U' || file.status === 'A') await open(working);
+    else if (file.status === 'D') await open(gitUri(api, root, file.path, ''), `${name} (deleted)`);
+    else await diff(gitUri(api, root, file.path, ''), working, `${name} (working tree)`);
+  }
+
   /** Repo-relative paths of files open in editor tabs (text and diff editors). */
   private openFiles(root: string): string[] {
     const paths = new Set<string>();
@@ -335,7 +369,7 @@ export class GraphViews implements vscode.WebviewViewProvider, vscode.Disposable
     return sel.repo === this.shown ? sel.file : null;
   }
 
-  private emit<E extends 'graph.sync' | 'graph.lineage' | 'graph.openFiles' | 'graph.refresh' | 'graph.activeFile' | 'graph.select' | 'graph.conflict'>(event: E, data: GraphHostEvents[E]): void {
+  private emit<E extends 'graph.sync' | 'graph.lineage' | 'graph.openFiles' | 'graph.refresh' | 'graph.activeFile' | 'graph.select' | 'graph.conflict' | 'graph.head' | 'graph.workingTreeChanged'>(event: E, data: GraphHostEvents[E]): void {
     for (const c of this.clients) c.emit(event, data);
   }
 }

@@ -2,7 +2,7 @@
   "name": "gitvision-x",
   "displayName": "GitVision X",
   "description": "Fast, quiet git blame for the line you're on, and a commit graph that follows your cursor.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "publisher": "TigranMkrtchyan",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -86,6 +86,18 @@
         "command": "gitvision.blame.copySha",
         "title": "Copy Commit SHA",
         "category": "GitVision"
+      },
+      {
+        "command": "gitvision.switchBranch",
+        "title": "Switch Branch…",
+        "category": "GitVision",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "gitvision.stash",
+        "title": "Stash Changes",
+        "category": "GitVision",
+        "icon": "$(archive)"
       },
       {
         "command": "gitvision.graph.openBeside",
@@ -311,7 +323,24 @@
           "when": "false"
         }
       ],
+      "scm/title": [
+        {
+          "command": "gitvision.switchBranch",
+          "when": "scmProvider == git",
+          "group": "navigation@-2"
+        },
+        {
+          "command": "gitvision.stash",
+          "when": "scmProvider == git",
+          "group": "navigation@-1"
+        }
+      ],
       "view/title": [
+        {
+          "command": "gitvision.switchBranch",
+          "when": "view == gitvision.graph",
+          "group": "navigation@1"
+        },
         {
           "command": "gitvision.graph.openBeside",
           "when": "view == gitvision.graph",
@@ -390,6 +419,11 @@
           "type": "boolean",
           "default": false,
           "description": "Show the active line's author in the status bar."
+        },
+        "gitvision.blame.prefetchBranches": {
+          "type": "boolean",
+          "default": true,
+          "description": "Blame the files you are looking at on your two most recent branches too, in the background, so switching to one shows blame at once."
         },
         "gitvision.blame.offerCommitGraph": {
           "type": "boolean",

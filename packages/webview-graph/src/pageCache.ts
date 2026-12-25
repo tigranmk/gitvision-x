@@ -22,6 +22,7 @@ export class PageCache {
   width = 1;
   private readonly pages = new Map<number, GraphPage>();
   private readonly inflight = new Map<number, AbortController>();
+  private held = false;
 
   constructor(
     private total: number,
@@ -30,18 +31,43 @@ export class PageCache {
     private readonly onError: (e: unknown) => void = () => {},
   ) {}
 
+  /**
+   * Keeps showing the loaded pages but fetches no more until reset(): the rows are about to be replaced, and
+   * a page of the new rows must not land among the old ones.
+   */
+  hold(): void {
+    this.held = true;
+    for (const c of this.inflight.values()) c.abort();
+    this.inflight.clear();
+  }
+
+  /** The pages rows [first, last] are on, as [start, count] ranges to fetch. */
+  static ranges(first: number, last: number): [number, number][] {
+    const out: [number, number][] = [];
+    for (let p = Math.floor(Math.max(0, first) / PAGE_ROWS); p <= Math.floor(Math.max(first, last, 0) / PAGE_ROWS); p++) out.push([p * PAGE_ROWS, PAGE_ROWS]);
+    return out;
+  }
+
+  /** Adds a page fetched by the caller (one of ranges()). Empty ones, past the end of a shorter graph, are ignored. */
+  put(page: GraphPage): void {
+    if (!page.commits.length) return;
+    this.pages.set(Math.floor(page.start / PAGE_ROWS), page);
+    if (page.width > this.width) this.width = page.width;
+  }
+
   /** Drops everything (history changed or another repo is shown). */
   reset(total: number): void {
     for (const c of this.inflight.values()) c.abort();
     this.inflight.clear();
     this.pages.clear();
+    this.held = false;
     this.total = total;
     this.width = 1;
   }
 
   /** Makes sure rows [first, last] (and a page either side) are loaded or loading. */
   ensure(first: number, last: number): void {
-    if (this.total === 0) return;
+    if (this.total === 0 || this.held) return;
     const lo = Math.max(0, Math.floor(first / PAGE_ROWS) - AHEAD);
     const hi = Math.min(Math.floor((this.total - 1) / PAGE_ROWS), Math.floor(Math.max(first, last) / PAGE_ROWS) + AHEAD);
     for (const [p, c] of this.inflight) {

@@ -36,16 +36,25 @@ const quote = (s: string) => `"${s.length > 60 ? `${s.slice(0, 59)}…` : s}"`;
 export class GraphActions implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   /** For tests: the last operation sent to the engine and how it ended. */
-  lastWrite: { op: RepoWriteOp; error?: string; code?: string } | null = null;
+  lastWrite: { op: RepoWriteOp; output?: string; error?: string; code?: string } | null = null;
+  private readonly _onDidWrite = new vscode.EventEmitter<string>();
+  /** A git operation finished (or failed) in the repo with this root. */
+  readonly onDidWrite = this._onDidWrite.event;
 
   constructor(
     private readonly pool: WorkerPool,
     private readonly repos: RepoRegistry,
     private readonly gitApi: () => GitAPI | undefined,
+    /** The repo of the active editor, or null. */
+    private readonly activeRoot: () => string | null,
   ) {
     const cmd = (id: string, fn: (c: CommitMenuContext) => Promise<unknown>) =>
       vscode.commands.registerCommand(id, (c: CommitMenuContext) => (c?.sha ? fn(c) : undefined));
     this.disposables.push(
+      this._onDidWrite,
+      // From the palette, or the Source Control title bar (which passes its repository).
+      vscode.commands.registerCommand('gitvision.switchBranch', (scm?: vscode.SourceControl) => this.withRepo(scm, (root) => this.switchBranch(root))),
+      vscode.commands.registerCommand('gitvision.stash', (scm?: vscode.SourceControl) => this.withRepo(scm, (root) => this.stash({ root, action: 'push' }))),
       cmd('gitvision.graph.checkout', (c) => this.checkout(c)),
       cmd('gitvision.graph.createBranch', (c) => this.createBranch(c)),
       cmd('gitvision.graph.createTag', (c) => this.createTag(c)),
@@ -55,6 +64,75 @@ export class GraphActions implements vscode.Disposable {
       cmd('gitvision.graph.compareWithHead', (c) => this.compareWithHead(c)),
       cmd('gitvision.graph.copySha', async (c) => vscode.env.clipboard.writeText(c.sha)),
     );
+  }
+
+  private async withRepo(scm: vscode.SourceControl | undefined, fn: (root: string) => Promise<unknown>): Promise<void> {
+    const roots = this.repos.all().map((s) => s.root);
+    let root = (scm?.rootUri && this.repos.sessionAt(scm.rootUri.fsPath)?.root) ?? this.activeRoot() ?? (roots.length === 1 ? roots[0] : undefined);
+    if (!roots.length) return void vscode.window.showInformationMessage('GitVision: no git repositories open.');
+    root ??= (await pick(roots.map((r) => ({ label: path.basename(r), description: r })), 'Which repository?'))?.description;
+    if (root) await fn(root);
+  }
+
+  /** The branch picker: branches used lately first, then the other local ones, then remote ones with no local branch. */
+  private async switchBranch(root: string): Promise<void> {
+    const choice = await pick(this.branchItems(root), 'Switch to a branch');
+    if (choice?.ref) await this.switchTo(root, choice.ref);
+  }
+
+  private async branchItems(root: string): Promise<BranchItem[]> {
+    const [refs, recent] = await Promise.all([this.refs(root), this.pool.request('repo.recentBranches', { root }, { affinity: root }).catch(() => [])]);
+    return branchItems(refs, recent);
+  }
+
+  /** Switches at once: git refuses if uncommitted changes would be lost, and then stashing them is offered. */
+  async switchTo(root: string, ref: { name: string; kind: 'branch' | 'remote' }): Promise<void> {
+    let target = ref;
+    if (ref.kind === 'remote') {
+      // The local branch may exist already: switch to it rather than fail to create it.
+      const local = localName(ref.name);
+      if ((await this.refs(root)).refs.some((r) => r.kind === 'branch' && r.name === local)) target = { name: local, kind: 'branch' };
+    }
+    const op: RepoWriteOp = target.kind === 'branch' ? { kind: 'checkout', branch: target.name } : { kind: 'checkoutRemote', remote: target.name };
+    await this.switchWith(root, op, target.kind === 'branch' ? target.name : localName(target.name));
+  }
+
+  private async switchWith(root: string, op: RepoWriteOp, to: string): Promise<boolean> {
+    if (await this.write(root, op, ['would-overwrite'])) return true;
+    if (this.lastWrite?.code !== 'would-overwrite') return false;
+    const ok = await confirm(
+      `Stash your changes and switch to ${to}?`,
+      'Your uncommitted changes conflict with that branch. They are saved in a stash, untracked files included, and you can bring them back from the graph’s changes panel.',
+      'Stash and Switch',
+    );
+    return ok && (await this.write(root, { kind: 'stashPush', message: `Before switching to ${to}` })) && (await this.write(root, op));
+  }
+
+  /** Stage and unstage run at once (each undoes the other); discarding cannot be undone, so it asks. */
+  async changeFiles({ root, action, paths }: { root: string; action: 'stage' | 'unstage' | 'discard'; paths: string[] }): Promise<void> {
+    if (!paths.length) return;
+    if (action === 'discard') {
+      const what = paths.length === 1 ? path.basename(paths[0]!) : `${paths.length} files`;
+      if (!(await confirm(`Discard your unstaged changes to ${what}?`, 'This cannot be undone. Staged changes are kept.', 'Discard Changes'))) return;
+    }
+    await this.write(root, { kind: action, paths });
+  }
+
+  async stash(a: { root: string } & ({ action: 'push'; message?: string } | { action: 'apply' | 'pop' | 'drop'; index: number; sha: string })): Promise<void> {
+    if (a.action === 'push') {
+      if (!(await this.write(a.root, { kind: 'stashPush', message: a.message }))) return;
+      const nothing = this.lastWrite?.output?.startsWith('No local changes');
+      vscode.window.setStatusBarMessage(nothing ? 'There are no changes to stash' : '$(archive) Changes stashed', 3000);
+      return;
+    }
+    const { root, action, index, sha } = a;
+    if (action === 'drop' && !(await confirm(`Drop stash ${index + 1}?`, 'The changes saved in it are deleted. This cannot be undone.', 'Drop Stash'))) return;
+    await this.write(root, { kind: action === 'apply' ? 'stashApply' : action === 'pop' ? 'stashPop' : 'stashDrop', index, sha });
+  }
+
+  /** The graph's row buttons: the same flows as the context menu. */
+  async commitAction(action: 'checkout' | 'cherryPick' | 'revert', c: CommitMenuContext): Promise<void> {
+    await (action === 'checkout' ? this.checkout(c) : this.applyCommit(c, action));
   }
 
   private async checkout(c: CommitMenuContext): Promise<void> {
@@ -72,9 +150,9 @@ export class GraphActions implements vscode.Disposable {
         `${quote(c.subject)}\n\nNew commits will not be on any branch until you create one.`,
         'Check Out',
       );
-      if (ok) await this.write(c.root, { kind: 'checkoutDetached', sha: c.sha });
+      if (ok) await this.switchWith(c.root, { kind: 'checkoutDetached', sha: c.sha }, short(c.sha));
     } else {
-      await this.write(c.root, { kind: 'checkout', branch: choice.label });
+      await this.switchWith(c.root, { kind: 'checkout', branch: choice.label }, choice.label);
     }
   }
 
@@ -176,7 +254,7 @@ export class GraphActions implements vscode.Disposable {
       const switching = refs.head.branch !== d.target.name;
       const detail = `${switching ? `Switches to ${d.target.name}, then merges` : 'Merges'} ${d.source.name} into it (fast-forward when possible).`;
       if (!(await confirm(`${choice.label}?`, detail, 'Merge'))) return;
-      if (switching && !(await this.write(d.root, { kind: 'checkout', branch: d.target.name }))) return;
+      if (switching && !(await this.switchWith(d.root, { kind: 'checkout', branch: d.target.name }, d.target.name))) return;
       await this.write(d.root, { kind: 'merge', branch: d.source.name });
     } else {
       const detail = `Switches to ${d.source.name} and replays its commits on top of ${d.target.name}. The rebased commits get new ids.`;
@@ -197,18 +275,19 @@ export class GraphActions implements vscode.Disposable {
     return this.pool.request('repo.refs', { root }, { affinity: root });
   }
 
-  /** Sends one confirmed op; reports failures and conflicts; resyncs the graph. Resolves true on success. */
-  private async write(root: string, op: RepoWriteOp): Promise<boolean> {
+  /** Sends one op; reports failures and conflicts, except codes the caller handles; resyncs the graph. Resolves true on success. */
+  private async write(root: string, op: RepoWriteOp, handled: string[] = []): Promise<boolean> {
     this.lastWrite = { op };
     try {
-      await this.pool.request('repo.write', { root, op }, { affinity: root });
+      this.lastWrite.output = (await this.pool.request('repo.write', { root, op }, { affinity: root })).output;
       return true;
     } catch (e) {
       const code = e instanceof RpcError ? e.code : undefined;
       this.lastWrite = { op, error: (e as Error).message, code };
+      if (code && handled.includes(code)) return false;
       if (code === 'conflict') {
         const open = 'Open Source Control';
-        const what = op.kind === 'deepen' ? 'Fetch' : op.kind === 'cherryPick' ? 'Cherry-pick' : op.kind === 'revert' ? 'Revert' : op.kind === 'rebase' ? 'Rebase' : 'Merge';
+        const what = op.kind === 'deepen' ? 'Fetch' : op.kind === 'cherryPick' ? 'Cherry-pick' : op.kind === 'revert' ? 'Revert' : op.kind === 'rebase' ? 'Rebase' : op.kind === 'stashApply' || op.kind === 'stashPop' ? 'Applying the stash (it is kept)' : 'Merge';
         // Not awaited: the notification stays until clicked, and the command must not wait for it.
         void vscode.window.showWarningMessage(`${what} stopped with conflicts. Resolve them, then continue.`, open).then((c) => {
           if (c === open) void vscode.commands.executeCommand('workbench.view.scm');
@@ -218,13 +297,34 @@ export class GraphActions implements vscode.Disposable {
       }
       return false;
     } finally {
-      this.repos.sessionAt(root)?.poke();
+      const session = this.repos.sessionAt(root);
+      void session?.checkHead();
+      session?.poke();
+      this._onDidWrite.fire(root);
     }
   }
 
   dispose(): void {
     for (const d of this.disposables) d.dispose();
   }
+}
+
+type BranchItem = vscode.QuickPickItem & { ref?: { name: string; kind: 'branch' | 'remote' } };
+
+/** `origin/feature/x` → `feature/x`: the name git gives the local branch. */
+const localName = (remote: string) => remote.slice(remote.indexOf('/') + 1);
+
+function branchItems({ head, refs }: RepoRefs, recent: string[]): BranchItem[] {
+  const local = refs.filter((r) => r.kind === 'branch' && r.name !== head.branch).map((r) => r.name);
+  const lately = recent.filter((n) => local.includes(n)).slice(0, 5);
+  const known = new Set([...local, head.branch]);
+  const group = (label: string, icon: string, kind: 'branch' | 'remote', names: string[]): BranchItem[] =>
+    names.length ? [{ label, kind: vscode.QuickPickItemKind.Separator }, ...names.map((name) => ({ label: name, iconPath: new vscode.ThemeIcon(icon), ref: { name, kind } }))] : [];
+  return [
+    ...group('Recent', 'history', 'branch', lately),
+    ...group('Branches', 'git-branch', 'branch', local.filter((n) => !lately.includes(n))),
+    ...group('Remote branches', 'cloud', 'remote', refs.filter((r) => r.kind === 'remote' && !known.has(localName(r.name))).map((r) => r.name)),
+  ];
 }
 
 /** Quick client-side check; the engine validates with git check-ref-format before running anything. */

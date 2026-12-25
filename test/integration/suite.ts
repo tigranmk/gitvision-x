@@ -249,6 +249,124 @@ export function defineSuite(): void {
       await rendered(6, / • huge file$/);
     });
   });
+  describe('Switching branches', () => {
+    const file = () => path.join(workspace, 'src', 'switch.ts');
+    // Every line differs between the branches: reloading the file may move the cursor to another line.
+    const body = (tag: string) => Array.from({ length: 6 }, (_, i) => `// ${tag}${i ? ` ${i}` : ''}`).join('\n') + '\n';
+    const text = async () => (await state()).lastRender?.text;
+    let editor: vscode.TextEditor;
+    // Reloading a file whose every line changed leaves the cursor at its end.
+    const toFirstLine = () => (editor.selection = new vscode.Selection(0, 0, 0, 0));
+
+    before(async () => {
+      writeFileSync(file(), body('main'));
+      git('add', 'src/switch.ts');
+      git('commit', '-qm', 'switch on main');
+      git('checkout', '-q', '-b', 'switch-b');
+      writeFileSync(file(), body('branch b'));
+      git('commit', '-qam', 'switch on b');
+      git('checkout', '-q', 'main');
+      // Both tips are indexed before any switch: the switches below change HEAD and nothing else.
+      const count = Number(git('rev-list', '--all', '--count'));
+      await waitFor('both branches indexed', async () => (await state()).repos.find((r) => r.info.root === realRoot)?.stats?.commitCount === count);
+      editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file()));
+      editor.selection = new vscode.Selection(0, 0, 0, 0);
+      await waitFor('blame on main', async () => / • switch on main$/.test((await text()) ?? ''));
+    });
+
+    it('shows the new branch\'s blame when HEAD moves between tips that are already indexed', async () => {
+      const samples: number[] = [];
+      for (const [branch, line, subject] of [['switch-b', '// branch b', / • switch on b$/], ['main', '// main', / • switch on main$/], ['switch-b', '// branch b', / • switch on b$/], ['main', '// main', / • switch on main$/]] as const) {
+        git('checkout', '-q', branch);
+        const t = performance.now();
+        await waitFor(`${branch} on disk`, async () => editor.document.lineAt(0).text === line);
+        toFirstLine();
+        await waitFor(`blame on ${branch}`, async () => subject.test((await text()) ?? '')).catch(async (e) => {
+          throw new Error(`${(e as Error).message}; ghost text: ${await text()}`, { cause: e });
+        });
+        samples.push(performance.now() - t);
+      }
+      console.log(`      checkout → blame of the new branch ${samples.map((s) => s.toFixed(0)).join(', ')} ms`);
+    });
+
+    it('never claims "Not committed yet" on the way', async () => {
+      const seen = new Set<string>();
+      let watching = true;
+      const watcher = (async () => {
+        while (watching) {
+          seen.add((await text()) ?? '');
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      })();
+      git('checkout', '-q', 'switch-b');
+      await waitFor('switch-b on disk', async () => editor.document.lineAt(0).text === '// branch b');
+      toFirstLine();
+      await waitFor('blame on switch-b', async () => / • switch on b$/.test((await text()) ?? ''));
+      git('checkout', '-q', 'main');
+      await waitFor('main on disk', async () => editor.document.lineAt(0).text === '// main');
+      toFirstLine();
+      await waitFor('blame on main', async () => / • switch on main$/.test((await text()) ?? ''));
+      watching = false;
+      await watcher;
+      assert.ok(![...seen].some((s) => /Not committed/.test(s)), [...seen].join(' | '));
+    });
+
+    it('blames again when a kept result cites commits HEAD does not have (amend)', async () => {
+      git('commit', '-q', '--amend', '--allow-empty', '-m', 'switch on main, reworded');
+      // Nothing in the file changed: only the commit that is credited.
+      await waitFor('blame of the amended commit', async () => / • switch on main, reworded$/.test((await text()) ?? ''));
+      git('commit', '-q', '--amend', '--allow-empty', '-m', 'switch on main');
+      await waitFor('blame after amending back', async () => / • switch on main$/.test((await text()) ?? ''));
+    });
+
+    it('switches from the picker, stashing first only when git would lose changes', async () => {
+      const answer = (...a: (string | undefined)[]) => vscode.commands.executeCommand('gitvision._test.answer', ...a);
+      const branch = () => git('branch', '--show-current').trim();
+      await vscode.commands.executeCommand('gitvision._test.prompts');
+      await answer('switch-b');
+      await vscode.commands.executeCommand('gitvision.switchBranch');
+      assert.equal(branch(), 'switch-b');
+      assert.deepEqual(await vscode.commands.executeCommand('gitvision._test.prompts'), ['Switch to a branch']);
+
+      writeFileSync(file(), body('dirty'));
+      await answer('main', undefined); // decline: nothing happens
+      await vscode.commands.executeCommand('gitvision.switchBranch');
+      assert.equal(branch(), 'switch-b');
+      assert.match(readFileSync(file(), 'utf8'), /dirty/);
+
+      await answer('main', 'Stash and Switch');
+      await vscode.commands.executeCommand('gitvision.switchBranch');
+      assert.equal(branch(), 'main');
+      assert.match(git('stash', 'list'), /Before switching to main/);
+      git('stash', 'drop', '-q');
+    });
+
+    it('opens staged and unstaged changes side by side, each against the right version', async () => {
+      writeFileSync(file(), body('staged'));
+      git('add', 'src/switch.ts');
+      writeFileSync(file(), body('unstaged'));
+      const sides = async (staged: boolean) => {
+        await vscode.commands.executeCommand('gitvision._test.openChange', { root: realRoot, file: { path: 'src/switch.ts', status: 'M' }, staged });
+        const tab = await waitFor('diff of the change', async () =>
+          vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t.input instanceof vscode.TabInputTextDiff && t.label.startsWith(`switch.ts (${staged ? 'staged' : 'working'}`)),
+        );
+        const { original, modified } = tab.input as vscode.TabInputTextDiff;
+        const lines = await Promise.all([original, modified].map(async (u) => (await vscode.workspace.openTextDocument(u)).lineAt(0).text));
+        await vscode.window.tabGroups.close(tab);
+        return lines;
+      };
+      assert.deepEqual(await sides(true), ['// main', '// staged']);
+      assert.deepEqual(await sides(false), ['// staged', '// unstaged']);
+      git('reset', '-q', '--hard');
+    });
+
+    it('stashes from the command', async () => {
+      writeFileSync(file(), body('to stash'));
+      await vscode.commands.executeCommand('gitvision.stash');
+      assert.equal(git('status', '--porcelain', '--', 'src/switch.ts'), '');
+      git('stash', 'drop', '-q');
+    });
+  });
   describe('F2 — graph', () => {
     it('contributes the graph view and opens it beside the editor', async () => {
       // The panel view resolves its webview; its state follows the active repo and its commit count.

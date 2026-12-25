@@ -58,6 +58,8 @@ export interface BlameResult {
   files: string[];
   /** Where the result came from: the worker's memory cache, the on-disk cache, or a git run. */
   source: 'memory' | 'disk' | 'git';
+  /** Hash of the ignore-revs files it was made with ('' when there are none). */
+  ignoreRevs: string;
   cacheHit: boolean;
 }
 
@@ -162,6 +164,44 @@ export interface WorktreeHead {
   current: boolean;
 }
 
+/** Where HEAD is, read from files (no git process). */
+export interface RepoHead {
+  /** Null in an empty repository. */
+  sha: string | null;
+  /** Null when HEAD is detached. */
+  branch: string | null;
+  /** git is rewriting the index or working tree now (index.lock exists): HEAD may be about to move. */
+  busy: boolean;
+}
+
+/** An uncommitted change. */
+export interface ChangedFile {
+  path: string;
+  /** Staged renames and copies: the path in HEAD. */
+  oldPath?: string;
+  /** git's status letter (A, M, D, R, C, T), '?' for untracked, 'U' for unmerged. */
+  status: string;
+}
+
+export interface StashEntry {
+  /** n of `stash@{n}`; `sha` says which stash that was when it was listed. */
+  index: number;
+  sha: string;
+  /** Unix seconds. */
+  time: number;
+  message: string;
+}
+
+export interface WorkingTree {
+  staged: ChangedFile[];
+  /** Includes untracked and unmerged files. */
+  unstaged: ChangedFile[];
+  /** Counts before the lists were capped. */
+  stagedTotal: number;
+  unstagedTotal: number;
+  stashes: StashEntry[];
+}
+
 export interface RepoRefs {
   /** HEAD's commit (null in an empty repo) and its branch (null when detached). */
   head: { sha: string | null; branch: string | null };
@@ -197,7 +237,15 @@ export interface MicroDiff {
 /** Git operations the graph can run. Each one is confirmed by the user before it is sent. */
 export type RepoWriteOp =
   | { kind: 'checkout'; branch: string }
+  /** Creates a local branch that tracks `remote` (`origin/topic` → `topic`) and switches to it. */
+  | { kind: 'checkoutRemote'; remote: string }
   | { kind: 'checkoutDetached'; sha: string }
+  /** Exact paths, never patterns. Unstaging a rename needs its old path in the list too. */
+  | { kind: 'stage' | 'unstage' | 'discard'; paths: string[] }
+  /** Untracked files are stashed too. */
+  | { kind: 'stashPush'; message?: string }
+  /** `sha` must still be the stash at `index`, or nothing runs. */
+  | { kind: 'stashApply' | 'stashPop' | 'stashDrop'; index: number; sha: string }
   | { kind: 'branch'; name: string; sha: string; checkout?: boolean }
   | { kind: 'tag'; name: string; sha: string; message?: string }
   | { kind: 'cherryPick'; sha: string; mainline?: number }
@@ -219,7 +267,8 @@ export type RepoWriteOp =
 
 /**
  * Errors from repo.write carry code 'conflict' (the operation stopped with conflicts to resolve),
- * 'invalid' (a bad name or argument; nothing ran) or 'git' (git refused; the message is its stderr).
+ * 'invalid' (a bad name or argument; nothing ran), 'would-overwrite' (a switch refused because it would lose
+ * uncommitted changes; nothing ran) or 'git' (git refused; the message is its stderr).
  */
 export interface RepoWriteResult {
   output: string;
@@ -309,7 +358,6 @@ export type EngineMethods = {
   'repo.resolve': MethodSpec<{ path: string }, RepoInfo | null>;
   'index.sync': MethodSpec<{ root: string; storageDir: string; full?: boolean }, IndexStats, SyncProgress>;
   'index.stats': MethodSpec<{ root: string }, IndexStats | null>;
-  /** Whether each commit is in the repo's index (reachable from a tip); null if the index is not loaded. */
   /** Rows [start, start + count) of the repo's graph; errors with code 'no-index' before the first index.sync. */
   'graph.page': MethodSpec<{ root: string; view?: GraphView; start: number; count: number }, GraphPage>;
   /**
@@ -344,7 +392,16 @@ export type EngineMethods = {
   /** Commits on one side since the base that touched a hunk's lines (`git log base..side -L`). */
   'conflicts.explain': MethodSpec<{ root: string; path: string; side: 'ours' | 'theirs'; lines: string[] }, ExplainCommit[]>;
   'repo.refs': MethodSpec<{ root: string }, RepoRefs>;
-  'index.contains': MethodSpec<{ root: string; shas: string[] }, boolean[] | null>;
+  /**
+   * Whether each commit is in the repo's index (reachable from a tip), or with `from`, in that commit's
+   * history. Null if the index is not loaded or does not have `from` yet.
+   */
+  'index.contains': MethodSpec<{ root: string; shas: string[]; from?: string }, boolean[] | null>;
+  /** HEAD from files: cheap enough to call on every .git event. */
+  'repo.head': MethodSpec<{ root: string }, RepoHead>;
+  /** Branches checked out lately, latest first, without the current one (deleted branches are left out). */
+  'repo.recentBranches': MethodSpec<{ root: string }, string[]>;
+  'repo.workingTree': MethodSpec<{ root: string }, WorkingTree>;
   'repo.commitGraph': MethodSpec<{ root: string }, CommitGraphStatus>;
   /** `git commit-graph write --reachable --changed-paths`. */
   'repo.writeCommitGraph': MethodSpec<{ root: string }, { durationMs: number }>;
@@ -354,6 +411,13 @@ export type EngineMethods = {
     BlameResult,
     BlameProgress
   >;
+  /**
+   * The blob each path has at `commit` (null: not there), at most one git process for all of them. A file whose
+   * blob and ignore-revs are unchanged after a HEAD move keeps its blame.
+   */
+  'blame.blobs': MethodSpec<{ root: string; commit: string; paths: string[] }, { blobs: (string | null)[]; ignoreRevs: string }>;
+  /** Blames `paths` as they are on the branches checked out lately, so switching to one finds them cached. */
+  'blame.prefetchBranches': MethodSpec<{ root: string; paths: string[]; branches: number; storageDir: string }, { blamed: number }>;
   /** Starts the repo's blame worker and caches its repo layout and blame config, ahead of the first file. */
   'blame.warm': MethodSpec<{ root: string }, null>;
   /**

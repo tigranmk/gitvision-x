@@ -56,6 +56,20 @@ describe('ViewStore', () => {
     expect(subjects((await store.get(repo.dir, base, { kind: 'branch' })).table).sort()).toEqual(['a', 'o1']);
   });
 
+  it('finds the view of a branch again after switching away and back', async () => {
+    const base = await setup();
+    const store = new ViewStore(git);
+    const main = await store.get(repo.dir, base, { kind: 'branch' });
+    repo.git('checkout', '-q', 'other');
+    await store.get(repo.dir, base, { kind: 'branch' });
+    repo.git('checkout', '-q', 'main');
+    expect((await store.get(repo.dir, base, { kind: 'branch' })).layout).toBe(main.layout);
+    // The same history under its own name is the same view; concurrent requests share one build.
+    expect((await store.get(repo.dir, base, { kind: 'ref', ref: 'refs/heads/main' })).layout).toBe(main.layout);
+    const [a, b] = await Promise.all([1, 2].map(() => store.get(repo.dir, base, { kind: 'ref', ref: 'refs/heads/side' })));
+    expect(a!.layout).toBe(b!.layout);
+  });
+
   it('ref = commits reachable from that branch, rebuilt when its tip moves; bad refs show nothing', async () => {
     const base = await setup();
     const store = new ViewStore(git);

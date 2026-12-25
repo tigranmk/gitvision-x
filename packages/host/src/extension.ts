@@ -95,7 +95,7 @@ export function activate(context: vscode.ExtensionContext) {
       log.warn(`vscode.git API unavailable: ${(e as Error).message}`);
     }
     blame = new BlameController(context, pool, repos, selection, () => gitApi, log);
-    actions = new GraphActions(pool, repos, () => gitApi);
+    actions = new GraphActions(pool, repos, () => gitApi, () => selection.get().repo);
     conflictStore = new ConflictStore(pool, repos, context.workspaceState);
     conflicts = new ConflictController(context, pool, repos, conflictStore, () => gitApi);
     context.subscriptions.push(blame.store.onDidLoad((e) => e.coldMs !== undefined && telemetry.record('blameCold', e.coldMs)));
@@ -192,6 +192,7 @@ export function activate(context: vscode.ExtensionContext) {
         })),
       ),
       vscode.commands.registerCommand('gitvision._test.graphOpenDiff', (a: Parameters<GraphViews['openDiff']>[0]) => graph?.openDiff(a)),
+      vscode.commands.registerCommand('gitvision._test.openChange', (a: Parameters<GraphViews['openChange']>[0]) => graph?.openChange(a)),
       vscode.commands.registerCommand('gitvision._test.fileBlame', async (uri: vscode.Uri) => {
         const doc = await vscode.workspace.openTextDocument(uri);
         // Follow replacements: a HEAD move invalidates the repo's blame (the old request ends 'cancelled')

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.0 — 2026-12-26
+
+- **Fixed: blame stayed on the old branch after switching** to a branch the extension already knew. Committed
+  lines read **Not committed yet**, or credited the other branch's commit, until the next commit or fetch.
+- **Faster branch switching:** a switch is noticed from files as git makes it. Files that are the same on both
+  branches keep their blame, and the visible files are blamed ahead of time on your two most recent branches
+  (setting: `gitvision.blame.prefetchBranches`).
+- **Graph:** the HEAD label moves at once, rows stay on screen while history reloads, and going back to a branch
+  you viewed before is instant.
+- **Switch Branch…**, in the Command Palette and the Source Control and Graph title bars: recent branches first,
+  remote ones included, and an offer to stash changes the switch would lose. Double-clicking a branch label in
+  the graph switches too.
+- **Uncommitted changes in the graph:** stage, unstage, discard and stash, open side-by-side diffs, and apply, pop
+  or drop stashes. **Stash Changes** is also in the Source Control title bar.
+- **Graph:** one-click check out, cherry-pick and revert buttons on the commit you point at.
+- Fixed: after a rebase or amend, blame could keep crediting the replaced commit.
+- Fixed: the empty line at the end of a file no longer says **Not committed yet**.
+
 ## 1.0.0 — 2026-11-29
 
 - **GitVision X is out of preview.** Inline blame, the commit graph, time travel and conflict resolution

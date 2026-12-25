@@ -1,5 +1,6 @@
 // Runs the integration suite in a real VS Code (downloaded to .vscode-test/).
 //   VSCODE_VERSION=1.95.0 node test/integration/run.mjs   pin a version (default: stable)
+//   GVX_GREP='Switching' node test/integration/run.mjs     only the tests whose name matches
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -74,7 +75,7 @@ try {
       '--log',
       'TigranMkrtchyan.gitvision-x:trace',
     ],
-    extensionTestsEnv: { GVX_WORKSPACE: workspace, GVX_WORKSPACE_REAL: realpathSync.native(workspace) },
+    extensionTestsEnv: { GVX_WORKSPACE: workspace, GVX_WORKSPACE_REAL: realpathSync.native(workspace), ...(process.env.GVX_GREP ? { GVX_GREP: process.env.GVX_GREP } : {}) },
   });
 } catch (e) {
   console.error('Integration tests failed:', e);

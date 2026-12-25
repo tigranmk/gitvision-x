@@ -16,6 +16,15 @@ import { blameHover, type DiffArgs } from './hover';
 
 export const IDLE_MS = 250;
 const HISTORY_COUNT = 10;
+/** Recent branches whose version of the visible files is blamed ahead of a switch, once things are quiet. */
+const PREFETCH_BRANCHES = 2;
+const PREFETCH_QUIET_MS = 2000;
+/** Longest to hold back the text of a reloaded file while git is still switching branches. */
+const SWITCH_WAIT_MS = 5000;
+/** After a switch the cursor has not really moved, whatever events the reload causes: no idle delay for this long. */
+const EAGER_MS = 500;
+/** Longest VS Code is expected to take to reload an open file after HEAD moved. */
+const RELOAD_MS = 1000;
 
 export interface RenderRecord {
   uri: string;
@@ -31,10 +40,11 @@ interface Config {
   enabled: boolean;
   heatmap: boolean;
   statusBar: boolean;
+  prefetchBranches: boolean;
 }
 const readConfig = (): Config => {
   const c = vscode.workspace.getConfiguration('gitvision.blame');
-  return { enabled: c.get('enabled', true), heatmap: c.get('gutterHeatmap', false), statusBar: c.get('statusBar', false) };
+  return { enabled: c.get('enabled', true), heatmap: c.get('gutterHeatmap', false), statusBar: c.get('statusBar', false), prefetchBranches: c.get('prefetchBranches', true) };
 };
 
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -60,6 +70,15 @@ export class BlameController implements vscode.Disposable {
   private rendered: { uri: string; line: number; info: LineBlame; entry: FileBlame } | undefined;
   private history: { key: string; controller: AbortController; promise: Promise<LineHistoryEntry[] | null> } | undefined;
   lastRender: RenderRecord | undefined;
+  /** Repos whose blame is being compared with a HEAD that just moved: rendering waits, or it would show the old branch. */
+  private readonly moving = new Map<string, Promise<void>>();
+  private eagerUntil = 0;
+  /** Set while a reloaded file waits for git to finish: nothing is rendered. */
+  private held = false;
+  private reloads = 0;
+  /** The active document when HEAD moved: until it is reloaded, its text is still the old branch's. */
+  private stale: { doc: vscode.TextDocument; version: number; until: number } | undefined;
+  private branchPrefetch: { timer: ReturnType<typeof setTimeout>; controller: AbortController } | undefined;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -82,7 +101,10 @@ export class BlameController implements vscode.Disposable {
       this.ghost,
       ...this.heat,
       this.statusItem,
-      vscode.window.onDidChangeVisibleTextEditors(() => this.prefetchVisible()),
+      vscode.window.onDidChangeVisibleTextEditors(() => {
+        this.prefetchVisible();
+        this.scheduleBranchPrefetch();
+      }),
       vscode.window.onDidChangeActiveTextEditor(() => this.schedule()),
       vscode.window.onDidChangeTextEditorSelection((e) => {
         if (e.textEditor === vscode.window.activeTextEditor) this.schedule();
@@ -91,12 +113,15 @@ export class BlameController implements vscode.Disposable {
         if (!e.contentChanges.length) return;
         // Hide while typing; the next idle render remaps the edited buffer.
         if (this.decorated?.document === e.document) this.clear();
-        if (vscode.window.activeTextEditor?.document === e.document) this.schedule();
+        if (vscode.window.activeTextEditor?.document !== e.document) return;
+        if (e.document.isDirty) this.schedule();
+        else void this.reloaded(e.document);
       }),
       vscode.workspace.onDidCloseTextDocument((d) => this.store.forget(d)),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (!e.affectsConfiguration('gitvision.blame')) return;
         this.config = readConfig();
+        this.scheduleBranchPrefetch();
         this.clear();
         this.refreshHeatmaps();
         this.schedule();
@@ -107,14 +132,22 @@ export class BlameController implements vscode.Disposable {
         this.prefetchVisible();
       }),
       repos.onDidSync(({ session, stats }) => {
-        if (!stats.refsChanged) return;
-        this.store.invalidateRepo(session.root);
-        this.prefetchVisible();
-        this.schedule();
+        if (stats.refsChanged && session.info.isShallow) {
+          this.store.invalidateRepo(session.root);
+          this.prefetchVisible();
+          this.schedule();
+        }
+        this.store.validateRepo(session.root);
+      }),
+      repos.onDidMoveHead(({ session, head, previous }) => {
+        if (previous && previous.sha !== head.sha) void this.headMoved(session.root, head.sha);
+        this.scheduleBranchPrefetch();
       }),
       this.store.onDidLoad((entry) => {
         this.refreshHeatmaps(entry);
         this.resumeIfWaiting(entry);
+        // Blamed again while its old blame was on screen (see BlameStore.validate).
+        if (this.rendered?.uri === entry.key && this.rendered.entry !== entry) this.schedule(0);
       }),
       this.store.onDidProgress((entry) => this.resumeIfWaiting(entry)),
       vscode.languages.registerHoverProvider({ scheme: 'file' }, { provideHover: (d, p, t) => this.provideHover(d, p, t) }),
@@ -135,6 +168,63 @@ export class BlameController implements vscode.Disposable {
     this.schedule();
   }
 
+  /** A branch switch, commit or reset: show the new blame as soon as it is there, not after the idle delay. */
+  private async headMoved(root: string, commit: string | null): Promise<void> {
+    const moved = this.store.headMoved(root, commit);
+    this.moving.set(root, moved);
+    await moved;
+    if (this.moving.get(root) !== moved) return; // HEAD moved again
+    this.moving.delete(root);
+    this.prefetchVisible();
+    this.refreshHeatmaps();
+    const doc = vscode.window.activeTextEditor?.document;
+    if (!doc || this.repos.fileOf(doc.uri)?.session.root !== root) return;
+    this.eagerUntil = performance.now() + EAGER_MS;
+    this.stale = doc.isDirty ? undefined : { doc, version: doc.version, until: performance.now() + RELOAD_MS };
+    this.schedule();
+  }
+
+  /**
+   * The active file was reloaded from disk, most often by a branch switch. git writes files first and moves
+   * HEAD last, so until it is done the new text would be compared with the old branch and every changed line
+   * would claim "Not committed yet": wait for HEAD, then show the blame at once.
+   */
+  private async reloaded(doc: vscode.TextDocument): Promise<void> {
+    const session = this.repos.fileOf(doc.uri)?.session;
+    if (!session) return this.schedule();
+    const reload = ++this.reloads;
+    this.held = true;
+    const until = performance.now() + SWITCH_WAIT_MS;
+    while ((await session.checkHead())?.busy && performance.now() < until) await new Promise((r) => setTimeout(r, 50));
+    if (reload !== this.reloads) return; // reloaded again: that call goes on waiting
+    this.held = false;
+    this.eagerUntil = performance.now() + EAGER_MS;
+    this.schedule();
+  }
+
+  /** Blames the visible files on recent branches in the background, so switching to one shows blame at once. */
+  private scheduleBranchPrefetch(): void {
+    clearTimeout(this.branchPrefetch?.timer);
+    this.branchPrefetch?.controller.abort();
+    this.branchPrefetch = undefined;
+    if (!this.config.enabled || !this.config.prefetchBranches) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const byRepo = new Map<string, Set<string>>();
+      for (const e of vscode.window.visibleTextEditors) {
+        const f = this.repos.fileOf(e.document.uri);
+        if (!f) continue;
+        const paths = byRepo.get(f.session.root) ?? new Set();
+        byRepo.set(f.session.root, paths.add(f.path));
+      }
+      for (const [root, paths] of byRepo) {
+        const params = { root, paths: [...paths], branches: PREFETCH_BRANCHES, storageDir: this.context.globalStorageUri.fsPath };
+        void this.pool.request('blame.prefetchBranches', params, { affinity: root, signal: controller.signal }).catch(() => {});
+      }
+    }, PREFETCH_QUIET_MS);
+    this.branchPrefetch = { timer, controller };
+  }
+
   /** D10: blame starts when a file becomes visible, not when the cursor stops. */
   private prefetchVisible(): void {
     if (!this.config.enabled) return;
@@ -151,7 +241,7 @@ export class BlameController implements vscode.Disposable {
     }
   }
 
-  private schedule(delay = IDLE_MS): void {
+  private schedule(delay = performance.now() < this.eagerUntil ? 0 : IDLE_MS): void {
     this.token++;
     clearTimeout(this.timer);
     if (this.rendered && this.rendered.line !== vscode.window.activeTextEditor?.selection.active.line) this.clear();
@@ -170,8 +260,13 @@ export class BlameController implements vscode.Disposable {
     const token = this.token;
     if (this.waiting !== token) this.renderStarted = t0;
     const editor = vscode.window.activeTextEditor;
-    if (!this.config.enabled || !editor) return this.clear();
+    if (!this.config.enabled || !editor || this.held) return this.clear();
     const doc = editor.document;
+    const moving = this.moving.size ? this.moving.get(this.repos.fileOf(doc.uri)?.session.root ?? '') : undefined;
+    if (moving) {
+      await moving;
+      if (token !== this.token) return;
+    }
     const entry = this.store.ensure(doc);
     if (!entry) {
       this.selection.update({ commit: null });
@@ -203,6 +298,19 @@ export class BlameController implements vscode.Disposable {
     const line = sel.active.line;
     const infoAt = (l: number): LineBlame => (isFailure(view) ? { kind: 'uncommitted' } : lineBlame(view, map, l));
     const info = infoAt(line);
+    // The empty line after the final newline is not a line to git: there is nothing to say about it.
+    if (sel.isEmpty && line > 0 && line === doc.lineCount - 1 && !doc.lineAt(line).text) {
+      this.waiting = undefined;
+      this.selection.update({ commit: null });
+      return this.clear();
+    }
+    const stale = this.stale;
+    if (stale && (stale.doc !== doc || stale.version !== doc.version || performance.now() > stale.until)) this.stale = undefined;
+    else if (stale && info.kind === 'uncommitted') {
+      // Old text against new blame. The reload renders at once; this is for a file that has no reload coming.
+      this.clear();
+      return this.schedule(100);
+    }
     const email = entry.session.info.userEmail;
     const locale = vscode.env.language;
     let text: string;
@@ -334,6 +442,9 @@ export class BlameController implements vscode.Disposable {
 
   dispose(): void {
     clearTimeout(this.timer);
+    this.reloads++;
+    clearTimeout(this.branchPrefetch?.timer);
+    this.branchPrefetch?.controller.abort();
     this.history?.controller.abort();
     for (const d of this.disposables) d.dispose();
   }

@@ -1,4 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { FIXTURES, openGraph, pixelAt, timeFromDelivery, type Harness } from './harness';
@@ -414,4 +416,134 @@ test('conflict map: a temporary node joins both sides; its panel shows progress,
   h.host.emit('graph.conflict', { root: h.root, conflict: null });
   await expect(page.locator('[role=option]')).toHaveCount(5);
   await expect(map).toHaveCount(0);
+});
+
+/** A throwaway copy of the small fixture, for tests that change the working tree or HEAD. */
+function copyOfSmall(): { fixture: string; git: (...args: string[]) => string; remove: () => void } {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gvx-small-'));
+  cpSync(path.join(FIXTURES, 'small'), dir, { recursive: true });
+  return {
+    fixture: path.relative(FIXTURES, dir),
+    git: (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim(),
+    remove: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+test('a switch moves the HEAD label at once, and never blanks the rows', async ({ page }) => {
+  const repo = copyOfSmall();
+  try {
+    h = await openGraph(page, repo.fixture);
+    const head = page.locator('.ref.head');
+    await expect(head).toHaveText('main');
+    // From here on, count the frames without a single commit on screen.
+    await page.evaluate(() => {
+      const w = window as unknown as { __blank: number };
+      w.__blank = 0;
+      const tick = () => {
+        if (!document.querySelector('[role=option] .subject')?.textContent) w.__blank++;
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+    const blank = () => page.evaluate(() => (window as unknown as { __blank: number }).__blank);
+
+    // All branches: the label moves from what the page already has, with no request to the host.
+    repo.git('checkout', '-q', 'feature');
+    const sent = h.requests.length;
+    const moved = await timeFromDelivery(page, `document.querySelector('.ref.head')?.textContent.trim() === 'feature'`);
+    h.host.emit('graph.head', { root: h.root, sha: repo.git('rev-parse', 'feature'), branch: 'feature' });
+    console.log(`HEAD moved → label on its new row: ${(await moved()).toFixed(1)} ms`);
+    expect(h.requests.length).toBe(sent);
+
+    // Current branch: the rows are replaced in place.
+    await page.getByLabel('Commits shown').selectOption('branch');
+    await expect(page.locator('[role=option] .subject')).toHaveText(['feature work', 'tweak app', 'initial']);
+    await page.evaluate(() => ((window as unknown as { __blank: number }).__blank = 0));
+    repo.git('checkout', '-q', 'main');
+    h.host.emit('graph.head', { root: h.root, sha: repo.git('rev-parse', 'main'), branch: 'main' });
+    await expect(page.locator('[role=option] .subject')).toHaveCount(5);
+    await expect(head).toHaveText('main');
+
+    // A refresh that finds the same tip only re-reads the labels.
+    const pages = h.requests.filter((r) => r.method === 'graph.page').length;
+    repo.git('branch', 'label-only');
+    h.host.emit('graph.refresh', { root: h.root });
+    await expect(page.locator('.ref', { hasText: 'label-only' })).toBeVisible();
+    expect(h.requests.filter((r) => r.method === 'graph.page').length).toBe(pages);
+
+    // New history (a sync replaced the index).
+    repo.git('commit', '-q', '--allow-empty', '-m', 'brand new');
+    const stats = await h.pool.request('index.sync', { root: h.root, storageDir: path.join(FIXTURES, repo.fixture, '.git', 'gvx') }, { affinity: h.root });
+    h.host.emit('graph.reset', { ...h.state, total: stats.commitCount });
+    await expect(page.locator('[role=option] .subject').first()).toHaveText('brand new');
+    expect(await blank()).toBe(0);
+  } finally {
+    repo.remove();
+  }
+});
+
+test('double-click on a branch label switches to it; row buttons offer check out, cherry-pick and revert', async ({ page }) => {
+  h = await openGraph(page, 'small');
+  await page.locator('.ref.head').dblclick(); // already there: nothing to do
+  await page.locator('.ref.branch', { hasText: 'feature' }).dblclick();
+  await expect.poll(() => h!.actions).toEqual([['switchBranch', { root: h.root, name: 'feature', kind: 'branch' }]]);
+  await page.keyboard.press('Escape');
+
+  const row = page.locator('[role=option]').nth(1);
+  await row.locator('.subject').hover();
+  const buttons = page.getByRole('toolbar', { name: /^Actions for/ });
+  await expect(buttons).toBeVisible();
+  expect(Math.abs((await buttons.boundingBox())!.y - (await row.boundingBox())!.y)).toBeLessThan(1);
+  await buttons.getByRole('button', { name: /^Cherry-pick/ }).click();
+  await expect.poll(() => h!.actions.at(-1)).toMatchObject(['commitAction', { action: 'cherryPick', sha: await row.getAttribute('data-sha') }]);
+  await page.screenshot({ path: 'test-results/graph-row-actions.png' });
+  await page.getByLabel('Commits shown').hover();
+  await expect(buttons).toHaveCount(0);
+});
+
+test('uncommitted changes: counted in the toolbar, staged, unstaged and stashed from the panel', async ({ page }) => {
+  const repo = copyOfSmall();
+  const dir = path.join(FIXTURES, repo.fixture);
+  try {
+    h = await openGraph(page, repo.fixture);
+    const button = page.getByRole('button', { name: /^Uncommitted changes/ });
+    await expect(page.locator('[role=option]')).toHaveCount(5);
+    await expect(button).toHaveCount(0); // a clean tree adds nothing to the toolbar
+
+    writeFileSync(path.join(dir, 'README.md'), 'changed\n');
+    writeFileSync(path.join(dir, 'src/new.ts'), 'x\n');
+    repo.git('add', 'README.md');
+    h.host.emit('graph.workingTreeChanged', { root: h.root });
+    await expect(button).toHaveText('2');
+    await button.click();
+    const panel = page.locator('aside.working-tree');
+    const staged = panel.getByRole('region', { name: 'Staged changes', exact: true });
+    const unstaged = panel.getByRole('region', { name: 'Unstaged changes' });
+    await expect(staged.locator('li')).toContainText(['README.md']);
+    await expect(unstaged.locator('li')).toContainText(['new.ts']);
+    await page.screenshot({ path: 'test-results/graph-working-tree.png' });
+
+    await staged.locator('li .open').click();
+    await staged.locator('li').hover();
+    await staged.getByRole('button', { name: 'Unstage README.md' }).click();
+    await unstaged.locator('li').hover();
+    await expect(unstaged.getByRole('button', { name: /^Discard/ })).toHaveCount(0); // untracked: nothing to go back to
+    await unstaged.getByRole('button', { name: 'Stage src/new.ts' }).click();
+    await panel.getByRole('button', { name: 'Stash all' }).click();
+    await expect.poll(() => h!.actions).toEqual([
+      ['openChange', { root: h.root, file: { path: 'README.md', status: 'M' }, staged: true }],
+      ['changeFiles', { root: h.root, action: 'unstage', paths: ['README.md'] }],
+      ['changeFiles', { root: h.root, action: 'stage', paths: ['src/new.ts'] }],
+      ['stash', { root: h.root, action: 'push' }],
+    ]);
+
+    repo.git('stash', 'push', '-q', '-u', '-m', 'later');
+    h.host.emit('graph.workingTreeChanged', { root: h.root });
+    await expect(panel).toContainText('Nothing to commit');
+    await panel.locator('li', { hasText: 'later' }).hover();
+    await panel.getByRole('button', { name: /^Pop stash/ }).click();
+    await expect.poll(() => h!.actions.at(-1)).toEqual(['stash', { root: h.root, action: 'pop', index: 0, sha: repo.git('rev-parse', 'stash@{0}') }]);
+  } finally {
+    repo.remove();
+  }
 });

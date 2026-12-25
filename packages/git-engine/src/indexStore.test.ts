@@ -131,6 +131,23 @@ describe('IndexStore', () => {
     expect(store.table(info!.root)!.parentsOf(2)).toEqual([]); // the cut is listed in .git/shallow
   });
 
+  it('tells which commits are in one commit\'s history, not only in the index', async () => {
+    const { repo, storage, root } = setup(1);
+    const base = repo.git('rev-parse', 'HEAD').trim();
+    repo.git('checkout', '-q', '-b', 'side');
+    const side = repo.commit('side', { 'g.txt': '1\n' });
+    repo.git('checkout', '-q', 'main');
+    const main = repo.commit('main', { 'h.txt': '1\n' });
+    const store = new IndexStore(git);
+    expect(store.contains(root, [base], main)).toBeNull();
+    await store.sync(root, storage);
+    expect(store.contains(root, [base, side, main])).toEqual([true, true, true]);
+    expect(store.contains(root, [base, side, main], main)).toEqual([true, false, true]);
+    expect(store.contains(root, [base, side, 'f'.repeat(40)], side)).toEqual([true, true, false]);
+    const next = repo.commit('next');
+    expect(store.contains(root, [base], next)).toBeNull(); // not indexed yet: unknown, not "no"
+  });
+
   it('reports worktree git dirs separately from the common dir', async () => {
     const { repo } = setup(1);
     const wt = tempDir('gvx-wt-');

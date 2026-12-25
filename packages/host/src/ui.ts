@@ -30,10 +30,11 @@ export async function confirm(message: string, detail: string, action: string): 
   return (await vscode.window.showWarningMessage(message, { modal: true, detail }, action)) === action;
 }
 
-export async function pick<T extends vscode.QuickPickItem>(items: T[], placeHolder: string): Promise<T | undefined> {
+/** `items` may still be loading: the picker opens at once and fills in. */
+export async function pick<T extends vscode.QuickPickItem>(items: T[] | Promise<T[]>, placeHolder: string): Promise<T | undefined> {
   if (testMode) {
     const label = answer(placeHolder);
-    return items.find((i) => i.label === label);
+    return (await items).find((i) => i.label === label);
   }
   return vscode.window.showQuickPick(items, { placeHolder });
 }

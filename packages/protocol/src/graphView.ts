@@ -1,5 +1,5 @@
 /** Host ↔ graph webview channel (an RpcEndpoint over the webview's postMessage). */
-import type { CommitDetails, CommitFile, ConflictFile, ConflictOp, GraphPage, MicroDiff, RefInfo, WorktreeHead } from './engine';
+import type { CommitDetails, CommitFile, ConflictFile, ConflictOp, GraphPage, MicroDiff, RefInfo, WorkingTree, WorktreeHead, ChangedFile } from './engine';
 import type { GraphView } from './graph';
 import type { MethodSpec } from './rpc';
 
@@ -81,6 +81,18 @@ export type GraphHostMethods = {
   'graph.details': MethodSpec<{ root: string; sha: string }, GraphCommitDetails>;
   /** Rows of commits (-1 when not in the graph), e.g. to jump to a parent. */
   'graph.rows': MethodSpec<{ root: string; view?: GraphView; shas: string[] }, number[]>;
+  /** Uncommitted changes and stashes. */
+  'graph.workingTree': MethodSpec<{ root: string }, WorkingTree>;
+  /** Stages or unstages at once; discarding is confirmed by the host first. */
+  'graph.changeFiles': MethodSpec<{ root: string; action: 'stage' | 'unstage' | 'discard'; paths: string[] }, null>;
+  /** Dropping is confirmed by the host first. */
+  'graph.stash': MethodSpec<{ root: string } & ({ action: 'push'; message?: string } | { action: 'apply' | 'pop' | 'drop'; index: number; sha: string }), null>;
+  /** Opens an uncommitted change in the diff editor: HEAD ↔ index when staged, else index ↔ working tree. */
+  'graph.openChange': MethodSpec<{ root: string; file: ChangedFile; staged: boolean }, null>;
+  /** Switches to a branch (a remote one gets a local branch that tracks it). */
+  'graph.switchBranch': MethodSpec<{ root: string; name: string; kind: 'branch' | 'remote' }, null>;
+  /** The same action as in a commit's context menu; the host asks before changing anything. */
+  'graph.commitAction': MethodSpec<{ root: string; action: 'checkout' | 'cherryPick' | 'revert'; sha: string; subject: string; parents: number }, null>;
   'clipboard.write': MethodSpec<{ text: string }, null>;
   /** Opens a commit's changes (against its first parent) in VS Code's multi-file diff editor. */
   'graph.openCommit': MethodSpec<{ root: string; sha: string }, null>;
@@ -116,6 +128,10 @@ export type GraphHostEvents = {
   'graph.select': { root: string; sha: string };
   /** HEAD or refs may have moved without the index changing (checkout): refetch refs and branch views. */
   'graph.refresh': { root: string };
+  /** HEAD moved: sent as it happens, before the index has synced. */
+  'graph.head': { root: string; sha: string | null; branch: string | null };
+  /** Files were saved, staged or stashed: ask for graph.workingTree again. */
+  'graph.workingTreeChanged': { root: string };
   /** The active editor's file changed (null: none, or outside the repo shown). */
   'graph.activeFile': { root: string; path: string | null };
   /** Repo-relative paths open in editor tabs changed. */

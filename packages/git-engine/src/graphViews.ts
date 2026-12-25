@@ -9,40 +9,47 @@ import { GraphLayout } from './graphLayout';
 import { LogTable } from './logTable';
 import { readRefSha, resolveRepo } from './repo';
 
+const pendingKey = (v: GraphView | undefined) => (v?.pending ? `+pending:${v.pending.parents.join(',')}` : '');
 export const viewKey = (v: GraphView | undefined): string =>
-  (!v || v.kind === 'all' ? 'all' : v.kind === 'branch' ? 'branch' : v.kind === 'ref' ? `ref:${v.ref}` : `file:${v.path}`) + (v?.pending ? `+pending:${v.pending.parents.join(',')}` : '');
+  (!v || v.kind === 'all' ? 'all' : v.kind === 'branch' ? 'branch' : v.kind === 'ref' ? `ref:${v.ref}` : `file:${v.path}`) + pendingKey(v);
 
 interface Built {
-  base: LogTable;
-  /** Tip the branch or ref view was built for. */
-  tip: string | null;
   table: LogTable;
   layout: GraphLayout;
 }
 
 /** Tables up to this size are laid out whole on the first page (stable column width). */
 const EAGER_LAYOUT_ROWS = 250_000;
+/** Built views kept, least recently used dropped first: enough to switch between a few branches and files. */
+const MAX_VIEWS = 8;
 
 export class ViewStore {
-  private readonly views = new Map<string, Promise<Built>>();
+  private readonly views = new Map<string, { base: LogTable; built: Promise<Built> }>();
   private readonly repos = new Map<string, Promise<RepoInfo | null>>();
 
   constructor(private readonly git: Git) {}
 
   /** The view's table and layout for `base` (the repo's current index), built on first use. */
   async get(root: string, base: LogTable, view: GraphView | undefined, signal?: AbortSignal): Promise<{ table: LogTable; layout: GraphLayout }> {
-    const key = `${root}\0${viewKey(view)}`;
     const tip = view?.kind === 'branch' ? await this.tip(root, 'HEAD', signal) : view?.kind === 'ref' ? await this.tip(root, view.ref, signal) : null;
-    let p = this.views.get(key);
-    const cur = p && (await p.catch(() => null));
-    if (!p || !cur || cur.base !== base || cur.tip !== tip) {
-      p = this.build(root, base, view, tip, signal);
-      this.views.set(key, p);
-      p.catch(() => {
-        if (this.views.get(key) === p) this.views.delete(key);
+    // A branch's view is kept by its tip, so switching back to a branch finds the view it had.
+    const byTip = view?.kind === 'branch' || view?.kind === 'ref';
+    const key = `${root}\0${byTip ? `tip:${tip}${pendingKey(view)}` : viewKey(view)}`;
+    let entry = this.views.get(key);
+    if (entry?.base !== base) {
+      // Views of a replaced index are never used again, and each holds that whole table.
+      for (const [k, v] of this.views) if (k.startsWith(`${root}\0`) && v.base !== base) this.views.delete(k);
+      const fresh = { base, built: this.build(root, base, view, tip, signal) };
+      fresh.built.catch(() => {
+        if (this.views.get(key) === fresh) this.views.delete(key);
       });
+      entry = fresh;
     }
-    const built = await p;
+    // Map order is insertion order: re-inserting marks it as just used.
+    this.views.delete(key);
+    this.views.set(key, entry);
+    while (this.views.size > MAX_VIEWS) this.views.delete(this.views.keys().next().value!);
+    const built = await entry.built;
     return { table: built.table, layout: built.layout };
   }
 
@@ -75,7 +82,7 @@ export class ViewStore {
     }
     const layout = new GraphLayout(table);
     if (table.count <= EAGER_LAYOUT_ROWS) layout.layoutTo(table.count - 1);
-    return { base, tip, table, layout };
+    return { table, layout };
   }
 
   /** HEAD or a branch's commit from files (no git process: this runs on every page request), git only as a fallback. */

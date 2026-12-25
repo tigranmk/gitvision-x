@@ -1,16 +1,18 @@
 /** Registers the git engine's handlers on an RPC endpoint (runs inside a worker thread). */
-import { ROW_PENDING, withTransfer, type GraphView, type EngineEvents, type EngineMethods, type EventMap, type RpcEndpoint, type NoMethods } from '@gvx/protocol';
+import { ROW_PENDING, withTransfer, type GraphView, type EngineEvents, type EngineMethods, type EventMap, type RepoInfo, type RpcEndpoint, type NoMethods } from '@gvx/protocol';
 import { BlameService } from './blame';
 import { commitGraphStatus, writeCommitGraph } from './commitGraph';
 import { Git } from './git';
+import { readHead, recentBranches } from './head';
 import { ViewStore, searchTable } from './graphViews';
 import { IndexStore } from './indexStore';
 import { commitDetails, parseRawNumstat } from './commitDetails';
 import { repoWrite } from './repoWrite';
+import { workingTree } from './workingTree';
 import { conflictState, explainConflict } from './conflicts';
 import { fileMicroDiff } from './microDiff';
 import { RevisionStore, fileRevisions } from './fileHistory';
-import { readRefs, resolveRepo } from './repo';
+import { readRefs, readRefSha, resolveRepo } from './repo';
 
 export function registerEngine(rpc: RpcEndpoint<EngineMethods, NoMethods, EngineEvents, EventMap>): void {
   const trace = (msg: string) => rpc.emit('engine.trace', { msg });
@@ -111,7 +113,27 @@ export function registerEngine(rpc: RpcEndpoint<EngineMethods, NoMethods, Engine
 
   rpc.handle('repo.refs', ({ root }, { signal }) => readRefs(ready().git, root, signal));
 
-  rpc.handle('index.contains', ({ root, shas }) => ready().index.contains(root, shas));
+  rpc.handle('index.contains', ({ root, shas, from }) => ready().index.contains(root, shas, from));
+
+  // The git dirs of a root never change while it is open, so finding HEAD costs no git process after the first call.
+  const layouts = new Map<string, Promise<RepoInfo | null>>();
+  const layout = async (root: string): Promise<RepoInfo> => {
+    let p = layouts.get(root);
+    if (!p) layouts.set(root, (p = resolveRepo(ready().git, root)));
+    const info = await p.catch(() => null);
+    if (info) return info;
+    layouts.delete(root);
+    throw Object.assign(new Error(`Not a git repository: ${root}`), { code: 'not-found' });
+  };
+  rpc.handle('repo.head', async ({ root }, { signal }) => readHead(ready().git, root, await layout(root), signal));
+  rpc.handle('repo.recentBranches', async ({ root }, { signal }) => {
+    const info = await layout(root);
+    const { branch } = await readHead(ready().git, root, info, signal);
+    const names = (await recentBranches(info.gitDir, branch)).slice(0, 50);
+    const tips = await Promise.all(names.map((n) => readRefSha(info.gitDir, info.commonDir, `refs/heads/${n}`)));
+    return names.filter((_, i) => tips[i]);
+  });
+  rpc.handle('repo.workingTree', ({ root }, { signal }) => workingTree(ready().git, root, signal));
 
   rpc.handle('repo.commitGraph', async ({ root }, { signal }) => {
     const info = await resolveRepo(ready().git, root, signal);
@@ -145,6 +167,12 @@ export function registerEngine(rpc: RpcEndpoint<EngineMethods, NoMethods, Engine
     await ready().blame.warm(root);
     return null;
   });
+
+  rpc.handle('blame.blobs', ({ root, commit, paths }, { signal }) => ready().blame.blobsAt(root, commit, paths, signal));
+
+  rpc.handle('blame.prefetchBranches', async ({ root, paths, branches, storageDir }, { signal }) => ({
+    blamed: await ready().blame.prefetchBranches(root, paths, branches, storageDir, signal),
+  }));
 
   rpc.handle('blame.remap', async ({ root, blobSha, text }, { signal }) => {
     const map = await ready().blame.remap(root, blobSha, text, signal);

@@ -21,6 +21,11 @@ export interface GraphMethodDeps {
   openCommit(root: string, sha: string): PromiseLike<void>;
   conflictFile(root: string, path: string, action: 'open' | 'keep' | 'delete' | 'ours' | 'theirs'): PromiseLike<unknown>;
   conflictRun(root: string, choice: 'continue' | 'skip' | 'abort'): PromiseLike<unknown>;
+  changeFiles(args: GraphHostMethods['graph.changeFiles']['params']): PromiseLike<unknown>;
+  stash(args: GraphHostMethods['graph.stash']['params']): PromiseLike<unknown>;
+  openChange(args: GraphHostMethods['graph.openChange']['params']): PromiseLike<unknown>;
+  switchBranch(args: GraphHostMethods['graph.switchBranch']['params']): PromiseLike<unknown>;
+  commitAction(args: GraphHostMethods['graph.commitAction']['params']): PromiseLike<unknown>;
 }
 
 export function registerGraphMethods(rpc: GraphRpc, d: GraphMethodDeps): void {
@@ -75,6 +80,32 @@ export function registerGraphMethods(rpc: GraphRpc, d: GraphMethodDeps): void {
   });
   rpc.handle('graph.conflictRun', async ({ root, choice }) => {
     await d.conflictRun(current(root), choice);
+    return null;
+  });
+  rpc.handle('graph.workingTree', ({ root }, { signal }) => d.pool.request('repo.workingTree', { root: current(root) }, { affinity: root, signal }));
+  rpc.handle('graph.changeFiles', async (args) => {
+    current(args.root);
+    await d.changeFiles(args);
+    return null;
+  });
+  rpc.handle('graph.stash', async (args) => {
+    current(args.root);
+    await d.stash(args);
+    return null;
+  });
+  rpc.handle('graph.openChange', async (args) => {
+    current(args.root);
+    await d.openChange(args);
+    return null;
+  });
+  rpc.handle('graph.switchBranch', async (args) => {
+    current(args.root);
+    await d.switchBranch(args);
+    return null;
+  });
+  rpc.handle('graph.commitAction', async (args) => {
+    current(args.root);
+    await d.commitAction(args);
     return null;
   });
   rpc.handle('graph.openCommit', async ({ root, sha }) => {

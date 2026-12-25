@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { LANE_COLORS, PENDING_SHA, relativeTime, type GraphRef, type GraphRefs, type GraphState, type GraphSync, type GraphView } from '@gvx/protocol';
+  import { LANE_COLORS, PENDING_SHA, relativeTime, type GraphRef, type GraphRefs, type GraphState, type GraphSync, type GraphView, type WorkingTree } from '@gvx/protocol';
   import ConflictMap from './ConflictMap.svelte';
   import Details from './Details.svelte';
   import { readTheme, watchTheme, type CanvasTheme } from '@gvx/ui-tokens';
@@ -10,6 +10,7 @@
   import { PageCache } from './pageCache';
   import { vscodeApi, type HostRpc } from './rpc';
   import SearchBar from './SearchBar.svelte';
+  import WorkingTreePanel from './WorkingTree.svelte';
 
   let { rpc }: { rpc: HostRpc } = $props();
 
@@ -146,54 +147,152 @@
     const repoChanged = next.root !== graph.root;
     graph = next;
     error = null;
-    if (repoChanged) selected = null;
+    if (repoChanged) {
+      selected = null;
+      tree = null;
+    }
     sync = next.sync;
     void loadView(repoChanged);
+    void loadTree();
   }
 
-  /** (Re)loads the current view: its size, then pages on demand; re-resolves sync, lineage and refs in it. */
+  /** The commit the shown branch view starts at (null in the other views), to tell when a refresh changes it. */
+  let loadedTip: string | null = null;
+  const tipIn = (r: GraphRefs) =>
+    filter === 'branch' ? r.head.sha : filter.startsWith('ref:') ? (r.refs.find((x) => x.kind !== 'tag' && refFilter(x) === filter)?.sha ?? null) : null;
+
+  /**
+   * (Re)loads the current view. A new view starts empty: its size, then pages on demand. The same view with
+   * new history keeps its rows on screen until the new ones are here, so a commit or a switch never blanks it.
+   */
   async function loadView(toTop: boolean) {
     const token = ++viewToken;
     const root = graph.root;
     const v = view;
-    loadedView = JSON.stringify([root, v]);
-    cache.reset(0);
-    total = 0;
-    lanes = 1;
-    refs = null;
+    const key = JSON.stringify([root, v]);
+    const keep = !toTop && key === loadedView && total > 0;
+    loadedView = key;
+    if (keep) {
+      cache.hold();
+      try {
+        const [r, ...pages] = await Promise.all([
+          rpc.request('graph.refs', { root: root!, view: v! }).catch(() => null),
+          ...PageCache.ranges(first, last).map(([start, count]) => rpc.request('graph.page', { root: root!, view: v!, start, count })),
+        ]);
+        if (token !== viewToken) return;
+        total = pages[0]!.total;
+        cache.reset(total);
+        for (const p of pages) cache.put(p);
+        lanes = cache.width;
+        error = null;
+        clearRows();
+        if (r) setRefs(r);
+      } catch (e) {
+        if (token !== viewToken) return;
+        cache.reset(0);
+        total = 0;
+        error = (e as Error).message;
+        return;
+      }
+    } else {
+      cache.reset(0);
+      total = 0;
+      lanes = 1;
+      refs = null;
+      clearRows();
+      if (toTop && scroller) scroller.scrollTop = scrollTop = 0;
+      if (toTop) activeRow = 0;
+      if (!root || !v) {
+        loading = false;
+        return;
+      }
+      loading = true;
+      try {
+        const head = await rpc.request('graph.page', { root, view: v, start: 0, count: 0 });
+        if (token !== viewToken) return;
+        total = head.total;
+        cache.reset(head.total);
+        version++;
+      } catch (e) {
+        if (token === viewToken) error = (e as Error).message;
+        return;
+      } finally {
+        if (token === viewToken) loading = false;
+      }
+      void loadRefs(token);
+    }
+    if (sync) void resolveSync(sync, token, false);
+    if (searching && query) void runSearch(query);
+  }
+
+  /** Row numbers of the replaced rows mean nothing any more. */
+  function clearRows() {
     syncRow = -1;
     lineage = new Int32Array(0);
     matches = [];
     matchIndex = -1;
     version++;
-    if (toTop && scroller) scroller.scrollTop = scrollTop = 0;
-    if (toTop) activeRow = 0;
-    if (!root || !v) {
-      loading = false;
-      return;
-    }
-    loading = true;
-    try {
-      const head = await rpc.request('graph.page', { root, view: v, start: 0, count: 0 });
-      if (token !== viewToken) return;
-      total = head.total;
-      cache.reset(head.total);
-      version++;
-    } catch (e) {
-      if (token === viewToken) error = (e as Error).message;
-      return;
-    } finally {
-      if (token === viewToken) loading = false;
-    }
-    void loadRefs(token);
-    if (sync) void resolveSync(sync, token, false);
-    if (searching && query) void runSearch(query);
   }
 
-  async function loadRefs(token = viewToken) {
-    const r = await rpc.request('graph.refs', { root: graph.root!, view: view! }).catch(() => null);
-    if (token === viewToken && r) refs = r;
+  function setRefs(r: GraphRefs) {
+    refs = r;
+    loadedTip = tipIn(r);
   }
+
+  async function fetchRefs(token: number) {
+    const r = await rpc.request('graph.refs', { root: graph.root!, view: view! }).catch(() => null);
+    return token === viewToken ? r : null;
+  }
+  async function loadRefs(token = viewToken) {
+    const r = await fetchRefs(token);
+    if (r) setRefs(r);
+  }
+
+  /** Something in .git changed but not the index: labels may have moved, and with them what a branch view shows. */
+  async function refresh() {
+    if (!graph.root || !view) return;
+    const r = await fetchRefs(viewToken);
+    if (!r) return;
+    if (tipIn(r) !== loadedTip) void loadView(false);
+    else setRefs(r);
+  }
+
+  /** HEAD moved just now. The label jumps to its new row at once, from what is already here. */
+  async function moveHead(sha: string | null, branch: string | null) {
+    if (filter === 'branch') return void loadView(false);
+    const token = viewToken;
+    if (!refs || !sha) return;
+    const known = refs.refs.find((r) => r.sha === sha)?.row;
+    const row = known ?? (await rowsOf([sha], token))?.[0] ?? -1;
+    // A commit that is not indexed yet: the reset that follows its sync brings the labels.
+    if (token !== viewToken || !refs || row < 0) return;
+    refs = { ...refs, head: { sha, branch, row } };
+  }
+
+  // ---- uncommitted changes and stashes ----
+  const WORKING_TREE = 'working-tree';
+  let tree = $state.raw<WorkingTree | null>(null);
+  let treeWanted = 0;
+  let treeLoading = false;
+  /** Bursts of events cost at most one extra git status. */
+  async function loadTree() {
+    treeWanted++;
+    if (treeLoading) return;
+    treeLoading = true;
+    for (let seen = 0; seen !== treeWanted; ) {
+      seen = treeWanted;
+      const root = graph.root;
+      const t = root && (await rpc.request('graph.workingTree', { root }).catch(() => null));
+      if (root === graph.root) tree = t || null;
+    }
+    treeLoading = false;
+  }
+  const changes = $derived(tree ? tree.stagedTotal + tree.unstagedTotal : 0);
+  const treeTitle = $derived.by(() => {
+    const n = tree?.stashes.length ?? 0;
+    const stashes = n ? `${n} ${n === 1 ? 'stash' : 'stashes'}` : '';
+    return [changes ? `${changes} uncommitted ${changes === 1 ? 'change' : 'changes'}` : '', stashes].filter(Boolean).join(', ');
+  });
 
   /** Rows of commits in the current view (-1 when filtered out). */
   async function rowsOf(shas: string[], token: number): Promise<number[] | null> {
@@ -352,9 +451,14 @@
       }),
       rpc.on('graph.refresh', (r) => {
         if (r.root !== graph.root) return;
-        // A checkout or reset moves a tip without changing the index: branch views change; refs always may.
-        if (filter === 'branch' || filter.startsWith('ref:')) void loadView(false);
-        else void loadRefs();
+        void refresh();
+        void loadTree();
+      }),
+      rpc.on('graph.head', (h) => {
+        if (h.root === graph.root) void moveHead(h.sha, h.branch);
+      }),
+      rpc.on('graph.workingTreeChanged', (w) => {
+        if (w.root === graph.root) void loadTree();
       }),
       rpc.on('graph.lineage', (l) => {
         if (l.seq !== sync?.seq) return;
@@ -381,6 +485,7 @@
   });
 
   $effect(() => {
+    void version; // the pages were replaced: fetch what scrolled into view meanwhile
     cache.ensure(first, last);
   });
 
@@ -471,6 +576,7 @@
     const box = rowsEl.getBoundingClientRect();
     const x = e.clientX - box.left;
     const el = (e.target as HTMLElement).closest<HTMLElement>('[role=option]');
+    hoverRow = el?.dataset.row ? Number(el.dataset.row) : -1;
     if (x >= graphW || !el?.dataset.row) return void (laneTip = null);
     const r = Number(el.dataset.row);
     const lane = Math.floor((x - GRAPH_PAD) / lanePlan.pitch);
@@ -493,6 +599,29 @@
           ? `Branch merged in by ${at(start.row)}`
           : null;
     laneTip = text ? { x: e.clientX + 12, y: e.clientY + 14, text } : null;
+  }
+
+  // ---- buttons on the row under the pointer: one toolbar moved from row to row, outside the listbox ----
+  let hoverRow = $state(-1);
+  const hovered = $derived.by(() => {
+    void version;
+    const c = hoverRow >= first && hoverRow <= last && hoverRow < total ? cache.row(hoverRow)?.commit : null;
+    return c && c.sha !== PENDING_SHA ? c : null;
+  });
+  function leaveRow(e: PointerEvent) {
+    laneTip = null;
+    if (!(e.relatedTarget as HTMLElement | null)?.closest?.('.row-actions')) hoverRow = -1;
+  }
+  function commitAction(action: 'checkout' | 'cherryPick' | 'revert') {
+    if (!hovered || !graph.root) return;
+    void rpc.request('graph.commitAction', { root: graph.root, action, sha: hovered.sha, subject: hovered.subject, parents: hovered.parents });
+  }
+
+  /** Double-click on a branch label switches to it. */
+  function onDblclick(e: MouseEvent) {
+    const ref = refAt(e);
+    if (!ref || !graph.root || (ref.kind === 'branch' && ref.name === refs?.head.branch)) return;
+    void rpc.request('graph.switchBranch', { root: graph.root, ...ref });
   }
 
   /** What VS Code passes to the commit context menu's commands (webview/context in package.json). */
@@ -566,6 +695,15 @@
     </label>
     {#if filter === 'file' && graph.activeFile}<span class="scope" title={graph.activeFile}>{graph.activeFile}</span>{/if}
     <span class="spacer"></span>
+    {#if treeTitle || selected === WORKING_TREE}
+      <button
+        class="icon changes"
+        title={treeTitle || 'No uncommitted changes'}
+        aria-label="Uncommitted changes: {treeTitle || 'none'}"
+        aria-expanded={selected === WORKING_TREE}
+        onclick={() => (selected = selected === WORKING_TREE ? null : WORKING_TREE)}
+      ><i class="codicon codicon-{changes || !tree?.stashes.length ? 'source-control' : 'archive'}"></i>{changes || tree?.stashes.length || 0}</button>
+    {/if}
     {#if searching}
       <SearchBar
         count={matches.length}
@@ -591,7 +729,7 @@
   {:else if total === 0}
     <p class="message">No commits{filter === 'file' ? ' touch this file' : ''}.</p>
   {/if}
-  <div class="scroller" bind:this={scroller} onscroll={() => (scrollTop = scroller.scrollTop)}>
+  <div class="scroller" bind:this={scroller} onscroll={() => { scrollTop = scroller.scrollTop; hoverRow = -1; }}>
     <div class="viewport" style:height="{viewHeight}px">
       <canvas bind:this={canvas} style:width="{graphW}px" style:height="{viewHeight}px"></canvas>
       <!-- Keyboard is on the listbox (↑/↓, PageUp/PageDown, Home/End, Enter, Space, Escape): rows need no handlers. -->
@@ -606,7 +744,8 @@
         onclick={select}
         oncontextmenu={select}
         onpointermove={onLaneHover}
-        onpointerleave={() => (laneTip = null)}
+        onpointerleave={leaveRow}
+        ondblclick={onDblclick}
         {ondragstart}
         {ondragover}
         {ondrop}
@@ -656,7 +795,7 @@
                   draggable={ref.kind !== 'tag'}
                   data-ref-name={ref.kind !== 'tag' ? ref.name : undefined}
                   data-ref-kind={ref.kind}
-                  title="{ref.kind === 'tag' ? 'Tag' : ref.kind === 'remote' ? 'Remote branch' : isHead(ref) ? 'Current branch (HEAD)' : 'Branch'} {ref.name}"
+                  title="{ref.kind === 'tag' ? 'Tag' : ref.kind === 'remote' ? 'Remote branch' : isHead(ref) ? 'Current branch (HEAD)' : 'Branch'} {ref.name}{ref.kind === 'tag' || isHead(ref) ? '' : ' (double-click to switch to it)'}"
                   style:--chip-color={theme?.lanes[row.graph.lane % LANE_COLORS]}
                 ><i class="codicon codicon-{ref.kind === 'tag' ? 'tag' : ref.kind === 'remote' ? 'cloud' : 'git-branch'}"></i>{ref.name}</span>
               {/each}
@@ -673,6 +812,21 @@
           {/if}
         {/each}
       </div>
+      {#if hovered}
+        <!-- Pointer shortcuts for what the context menu (also on the keyboard's menu key) offers. -->
+        <div
+          class="row-actions"
+          role="toolbar"
+          tabindex="-1"
+          aria-label="Actions for {shortSha(hovered.sha)}"
+          style:transform="translateY({hoverRow * ROW_HEIGHT - scrollTop}px)"
+          onpointerleave={() => (hoverRow = -1)}
+        >
+          <button tabindex="-1" title="Check out…" aria-label="Check out {shortSha(hovered.sha)}" onclick={() => commitAction('checkout')}><i class="codicon codicon-arrow-swap"></i></button>
+          <button tabindex="-1" title="Cherry-pick…" aria-label="Cherry-pick {shortSha(hovered.sha)}" onclick={() => commitAction('cherryPick')}><i class="codicon codicon-git-commit"></i></button>
+          <button tabindex="-1" title="Revert…" aria-label="Revert {shortSha(hovered.sha)}" onclick={() => commitAction('revert')}><i class="codicon codicon-discard"></i></button>
+        </div>
+      {/if}
     </div>
     <div style:height="{Math.max(0, rowCount * ROW_HEIGHT - viewHeight)}px"></div>
   </div>
@@ -682,6 +836,8 @@
   {/if}
   {#if selected === PENDING_SHA && graph.root && graph.conflict}
     <ConflictMap {rpc} root={graph.root} conflict={graph.conflict} onClose={() => (selected = null)} />
+  {:else if selected === WORKING_TREE && graph.root}
+    {#if tree}<WorkingTreePanel {rpc} root={graph.root} {tree} onClose={() => (selected = null)} />{/if}
   {:else if selected && graph.root}
     <Details
       {rpc}
@@ -757,6 +913,38 @@
     padding: 2px;
     border-radius: var(--gvx-radius);
     cursor: pointer;
+  }
+  .toolbar button.changes {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    font: inherit;
+  }
+  .toolbar button.changes[aria-expanded='true'] {
+    background: var(--gvx-selection);
+    color: var(--gvx-selection-text);
+  }
+  .row-actions {
+    position: absolute;
+    top: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    height: var(--gvx-row-height);
+    padding: 0 var(--gvx-space-1);
+    background: var(--gvx-surface-raised);
+    border-left: 1px solid var(--gvx-border);
+  }
+  .row-actions button {
+    padding: 2px;
+    border: none;
+    background: none;
+    color: inherit;
+    border-radius: var(--gvx-radius);
+    cursor: pointer;
+  }
+  .row-actions button:hover {
+    background: var(--gvx-hover);
   }
   .toolbar button.icon:hover {
     background: var(--gvx-hover);

@@ -24,6 +24,16 @@ const token = await refresh(session);      You, 3 days ago • Fix token refresh
   [`blame.ignoreRevsFile`](https://git-scm.com/docs/git-blame#Documentation/git-blame.txt---ignore-revs-fileltfilegt)
   are skipped (useful for formatting commits).
 
+### Switch branches without waiting
+
+- Blame follows a branch switch as it happens, whether you switch here, in VS Code or in a terminal. Files that
+  are the same on both branches keep their blame; the others are blamed again at once.
+- The files you are looking at are blamed on your two most recent branches in the background, so going back and
+  forth between branches shows blame immediately. Turn this off with `gitvision.blame.prefetchBranches`.
+- **GitVision: Switch Branch…** (also a button in the Source Control and Graph title bars) lists the branches you
+  used last first. If a switch would lose uncommitted changes, it offers to stash them.
+- The graph moves the HEAD label at once and keeps its rows on screen while it updates.
+
 ### Line history on hover
 
 Hover the blame text to see:
@@ -58,8 +68,12 @@ editor. It stays smooth at 60 fps on repositories with 100,000+ commits.
   (without checking it out), or only commits that touched the active file. Press <kbd>/</kbd> to search by message, author or SHA; type `path:src/app.ts` (globs
   work) for commits that touched a path.
 - **Git actions:** right-click a commit to check it out, create a branch or tag, cherry-pick, revert,
-  reset the current branch to it, or compare it with HEAD. Drag one branch label onto another to merge
-  or rebase. Every action that changes the repository asks first and says exactly what will happen.
+  reset the current branch to it, or compare it with HEAD. Point at a commit for one-click check out,
+  cherry-pick and revert buttons. Drag one branch label onto another to merge or rebase, or double-click one
+  to switch to it. Actions that add, move or discard commits or changes ask first and say exactly what will
+  happen; switching, staging and stashing run at once, because none of them loses work.
+- **Uncommitted changes:** when there are any, the toolbar shows how many. Click it to stage, unstage, discard or
+  stash them, open each one as a side-by-side diff, and apply, pop or drop stashes.
 - **Labels:** branches, remote branches, tags, a detached HEAD, and the HEADs of your other worktrees.
   Shallow clones end with a **Fetch more** row.
 - **Keyboard:** ↑/↓, Page Up/Down, Home/End to move, Space to show details, Enter to open the commit's
@@ -99,6 +113,11 @@ When a merge, rebase, cherry-pick or revert stops with conflicts:
   every conflicted file, progress so far, and **Continue**, **Skip** or **Abort**. The status bar shows the
   same, with the step counter during a rebase.
 
+### Changed lines in the gutter
+
+VS Code already draws coloured bars next to added, modified and deleted lines as you type (`scm.diffDecorations`),
+so GitVision doesn't draw a second set.
+
 ### Optional extras
 
 - **Gutter heatmap:** colours the gutter by line age, from warm (recent) to cool (old).
@@ -121,6 +140,8 @@ Open the Command Palette (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P
 
 | Command | What it does |
 |---|---|
+| **GitVision: Switch Branch…** | Switches to a branch, the ones you used last first. |
+| **GitVision: Stash Changes** | Stashes every uncommitted change, untracked files included. |
 | **GitVision: Open Graph Beside** | Opens the commit graph next to the editor. |
 | **GitVision: Time Travel: Browse File History…** | Lists the active file's revisions and previews them as you move. |
 | **GitVision: Conflicts: Continue, Skip or Abort…** | Finishes, skips the current commit of, or aborts the merge or rebase in progress. |
@@ -137,6 +158,7 @@ Open the Command Palette (<kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P
 | `gitvision.blame.enabled` | `true` | Show blame as faded text on the current line. |
 | `gitvision.blame.gutterHeatmap` | `false` | Colour the gutter by line age. |
 | `gitvision.blame.statusBar` | `false` | Show the current line's author in the status bar. |
+| `gitvision.blame.prefetchBranches` | `true` | Blame the visible files on your two most recent branches in the background. |
 | `gitvision.blame.offerCommitGraph` | `true` | In repositories with 10,000+ commits, offer once to build git's commit-graph (see [Performance](#performance)). |
 
 ## Performance
@@ -167,8 +189,8 @@ don't see blame twice. Nothing else in GitLens is changed, and you can decline.
 - It keeps a commit index and a blame cache in VS Code's extension storage on your machine. The blame
   cache is capped at 256 MB.
 - Time travel only reads: revisions open read-only and are never written to disk.
-- It changes your repository only when you ask: a graph action you confirmed (checkout, branch, tag,
-  cherry-pick, revert, reset, merge, rebase), a conflict resolution you chose (staging, deleting or taking
+- It changes your repository only when you ask: a graph action (checkout, branch, tag, cherry-pick, revert,
+  reset, merge, rebase), staging, unstaging, discarding or stashing changes, a conflict resolution you chose (staging, deleting or taking
   one side of a file; continuing, skipping or aborting the operation), or the commit-graph file if you
   accept that offer.
 

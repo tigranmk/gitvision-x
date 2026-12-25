@@ -17,7 +17,7 @@ const STOPPED_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebas
 class WriteError extends Error {
   constructor(
     message: string,
-    readonly code: 'invalid' | 'conflict' | 'git',
+    readonly code: 'invalid' | 'conflict' | 'would-overwrite' | 'git',
   ) {
     super(message);
   }
@@ -27,7 +27,16 @@ class WriteError extends Error {
 export interface WriteStep {
   args: string[];
   env?: Record<string, string>;
+  input?: string;
 }
+
+/**
+ * Paths on stdin (Windows limits the command line), NUL-separated so any name works, and never read as globs.
+ */
+const withPaths = (args: string[], paths: string[]): WriteStep => {
+  if (!paths.length || paths.some((p) => !p || p.includes('\0'))) throw new WriteError('No files given', 'invalid');
+  return { args: [...args, '--pathspec-from-file=-', '--pathspec-file-nul'], input: paths.join('\0'), env: { GIT_LITERAL_PATHSPECS: '1' } };
+};
 
 /** Pathspec for one exact path: never read as an option (after --) nor as a glob (literal magic). */
 const literal = (p: string) => `:(literal)${p}`;
@@ -41,6 +50,12 @@ export function writeSteps(op: RepoWriteOp): WriteStep[] {
       return [{ args: ['add', '--', literal(op.path)] }];
     case 'deleteFile':
       return [{ args: ['rm', '-q', '--', literal(op.path)] }];
+    case 'stage':
+      return [withPaths(['add', '-A'], op.paths)];
+    case 'unstage':
+      return [withPaths(['reset', '-q'], op.paths)];
+    case 'discard':
+      return [withPaths(['restore', '--worktree'], op.paths)];
     case 'continue':
     case 'skip':
     case 'abort': {
@@ -69,6 +84,18 @@ export function writeArgs(op: RepoWriteOp): string[] {
   switch (op.kind) {
     case 'checkout':
       return ['switch', '--end-of-options', op.branch];
+    case 'checkoutRemote':
+      if (!/^[^-/][^/]*\/./.test(op.remote)) throw new WriteError(`Not a remote branch: ${op.remote}`, 'invalid');
+      return ['switch', '--track', '--end-of-options', op.remote];
+    case 'stashPush':
+      return ['stash', 'push', '--include-untracked', ...(op.message ? ['-m', op.message] : [])];
+    case 'stashApply':
+    case 'stashPop':
+    case 'stashDrop': {
+      if (!Number.isInteger(op.index) || op.index < 0) throw new WriteError(`Not a stash: ${op.index}`, 'invalid');
+      const name = `stash@{${op.index}}`;
+      return op.kind === 'stashDrop' ? ['stash', 'drop', name] : ['stash', op.kind === 'stashPop' ? 'pop' : 'apply', name];
+    }
     case 'checkoutDetached':
       return ['switch', '--detach', '--end-of-options', sha(op.sha)];
     case 'branch':
@@ -99,7 +126,9 @@ function namesOf(op: RepoWriteOp): string[][] {
   switch (op.kind) {
     case 'checkout':
     case 'merge':
-      return [['--branch', op.kind === 'checkout' ? op.branch : op.branch]];
+      return [['--branch', op.branch]];
+    case 'checkoutRemote':
+      return [[`refs/remotes/${op.remote}`]];
     case 'branch':
       return [['--branch', op.name]];
     case 'tag':
@@ -119,6 +148,11 @@ export async function repoWrite(git: Git, root: string, op: RepoWriteOp): Promis
       throw new WriteError(`Not a valid name: ${name}`, 'invalid');
     }
   }
+  if (op.kind === 'stashApply' || op.kind === 'stashPop' || op.kind === 'stashDrop') {
+    // Stashes are numbered from the newest: a stash made meanwhile would shift this one.
+    const now = (await git.tryText(['rev-parse', '--verify', '-q', `stash@{${op.index}}`], { cwd: root }))?.trim();
+    if (!now || now !== op.sha) throw new WriteError('The stash list changed. Try again.', 'invalid');
+  }
   const steps = writeSteps(op);
   const repo = await resolveRepo(git, root);
   const inProgress = () => (repo ? STOPPED_MARKERS.filter((f) => existsSync(path.join(repo.gitDir, f))) : []);
@@ -126,12 +160,15 @@ export async function repoWrite(git: Git, root: string, op: RepoWriteOp): Promis
   try {
     // No signal: a write is never killed halfway.
     let output = '';
-    for (const step of steps) output += (await git.text(step.args, { cwd: root, env: step.env })).trim();
+    for (const step of steps) output += (await git.text(step.args, { cwd: root, env: step.env, input: step.input })).trim();
     return { output };
   } catch (e) {
     if (!(e instanceof GitError)) throw e;
     // A conflict is this op stopping halfway: a marker that was not there before it ran.
     const stopped = inProgress().some((f) => !before.includes(f));
-    throw new WriteError(e.stderr.trim() || e.message, stopped ? 'conflict' : 'git');
+    const refused = (op.kind === 'checkout' || op.kind === 'checkoutRemote' || op.kind === 'checkoutDetached') && /would be overwritten by checkout/.test(e.stderr);
+    // A stash that conflicts leaves no marker; git reports the conflicts on stdout and keeps the stash.
+    const unmerged = (op.kind === 'stashApply' || op.kind === 'stashPop') && !!(await git.tryText(['ls-files', '-u'], { cwd: root }));
+    throw new WriteError(e.stderr.trim() || e.message, stopped || unmerged ? 'conflict' : refused ? 'would-overwrite' : 'git');
   }
 }

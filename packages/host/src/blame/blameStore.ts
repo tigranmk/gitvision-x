@@ -65,12 +65,15 @@ export interface FileBlame {
   readonly key: string;
   readonly session: RepoSession;
   readonly path: string;
+  readonly document: vscode.TextDocument;
   readonly controller: AbortController;
   readonly promise: Promise<BlameOutcome>;
   /** Set once the promise settles, for the synchronous path. */
   outcome?: BlameOutcome;
   partial?: PartialBlame;
   blobSha?: string;
+  /** The HEAD whose history the blame was last checked against (see validate). */
+  validFor?: string;
   /** Prefetch start → blame complete (ms). */
   coldMs?: number;
   /** Consecutive failed attempts, this one included once it failed. */
@@ -124,6 +127,7 @@ export class BlameStore implements vscode.Disposable {
       key,
       session: file.session,
       path: file.path,
+      document: doc,
       controller,
       failures: failure ? (existing?.failures ?? 0) : 0,
       promise: this.pool
@@ -162,7 +166,7 @@ export class BlameStore implements vscode.Disposable {
       } else {
         entry.blobSha = outcome.blobSha ?? undefined;
         this.log.trace(`blame ${file.path}: ${entry.coldMs.toFixed(0)} ms (${outcome.source})`);
-        if (outcome.source === 'disk') void this.validate(entry, doc, outcome);
+        if (outcome.source !== 'git') void this.validate(entry);
       }
       this._onDidLoad.fire(entry);
     });
@@ -204,17 +208,50 @@ export class BlameStore implements vscode.Disposable {
   }
 
   /**
-   * A disk-cache hit is keyed by (path, blob), not by history. If history was rewritten since it was
-   * stored (rebase, amend), it may cite commits no tip reaches any more: then blame again from git.
+   * Cached and kept blame is keyed by (path, blob), not by history. After a rebase or amend, or when another
+   * branch got the same content by its own commits, it may cite commits HEAD's history does not have: then
+   * blame again from git.
    */
-  private async validate(entry: FileBlame, doc: vscode.TextDocument, outcome: BlameResult): Promise<void> {
+  private async validate(entry: FileBlame): Promise<void> {
     await entry.session.whenIndexed;
+    const outcome = entry.outcome;
+    const from = entry.session.head?.sha;
+    if (!from || entry.validFor === from || !outcome || isFailure(outcome)) return;
     const shas = [...new Set(outcome.commits.filter((c) => !c.uncommitted).map((c) => c.sha))];
     const root = entry.session.root;
-    const known = await this.pool.request('index.contains', { root, shas }, { affinity: root }).catch(() => null);
-    if (!known || known.every(Boolean) || this.files.get(entry.key) !== entry) return;
-    this.log.info(`blame ${entry.path}: cached result cites rewritten commits; blaming again`);
-    this.ensure(doc, { refresh: true });
+    const known = await this.pool.request('index.contains', { root, shas, from }, { affinity: root }).catch(() => null);
+    // null: HEAD is not indexed yet. The sync that indexes it validates again.
+    if (!known || this.files.get(entry.key) !== entry || entry.session.head?.sha !== from) return;
+    if (known.every(Boolean)) {
+      entry.validFor = from;
+      return;
+    }
+    this.log.info(`blame ${entry.path}: cached result cites commits that are not in HEAD's history; blaming again`);
+    this.ensure(entry.document, { refresh: true });
+  }
+
+  /** The index caught up with HEAD: check the blame of the repo's open files against its history. */
+  validateRepo(root: string): void {
+    for (const f of [...this.files.values()]) if (f.session.root === root) void this.validate(f);
+  }
+
+  /**
+   * HEAD moved to `commit`. Files with the same content there keep their blame, so switching branches costs
+   * nothing for them; the others are dropped, to be blamed again when shown.
+   */
+  async headMoved(root: string, commit: string | null): Promise<void> {
+    const open = [...this.files.values()].filter((f) => f.session.root === root);
+    if (!open.length) return;
+    const at = commit && (await this.pool.request('blame.blobs', { root, commit, paths: open.map((f) => f.path) }, { affinity: root }).catch(() => null));
+    open.forEach((f, i) => {
+      if (this.files.get(f.key) !== f) return;
+      const o = f.outcome;
+      const kept = !!at && (isFailure(o) ? o.code === 'not-tracked' && at.blobs[i] === null : !!o && o.blobSha === at.blobs[i] && o.ignoreRevs === at.ignoreRevs);
+      // Asked for after HEAD moved (a file opened just now): it is already the new blame.
+      if (kept || (!isFailure(o) && o?.rev === commit)) return;
+      f.controller.abort();
+      this.files.delete(f.key);
+    });
   }
 
   forget(doc: vscode.TextDocument): void {
@@ -237,7 +274,7 @@ export class BlameStore implements vscode.Disposable {
     return true;
   }
 
-  /** HEAD or refs moved: blame of HEAD may have changed for every file of the repo. */
+  /** Drops every blame of the repo: its history changed under the same HEAD (a shallow clone got deeper). */
   invalidateRepo(root: string): void {
     for (const [key, f] of this.files) {
       if (f.session.root === root) {

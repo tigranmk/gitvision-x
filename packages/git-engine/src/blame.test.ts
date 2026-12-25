@@ -119,6 +119,53 @@ describe('BlameService', () => {
     expect(b.commits.every((c) => c.author && c.summary)).toBe(true);
   });
 
+  it('finds many blobs at a commit with one git process, then none', async () => {
+    const counting = new CountingGit('git');
+    const svc = new BlameService(counting);
+    await svc.warm(root);
+    counting.calls = 0;
+    repo.commit('odd names', { 'dir/with space.txt': 'x\n' });
+    const head = repo.git('rev-parse', 'HEAD').trim();
+    const paths = ['many.txt', 'gone.txt', 'dir/with space.txt', 'dir', 'new\nline.txt'];
+    const { blobs } = await svc.blobsAt(root, head, paths);
+    expect(blobs).toEqual([repo.git('rev-parse', 'HEAD:many.txt').trim(), null, repo.git('rev-parse', 'HEAD:dir/with space.txt').trim(), null, null]);
+    expect(counting.calls).toBe(1);
+    await svc.blobsAt(root, head, ['many.txt', 'dir/with space.txt']);
+    expect(counting.calls).toBe(1);
+    await expect(svc.blobsAt(root, '--all', ['many.txt'])).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('blames recent branches ahead of a switch, so the switch finds the result cached', async () => {
+    const other = makeRepo();
+    try {
+      const dir = fwd(other.dir);
+      const storageDir = tempDir('gvx-blame-store-');
+      other.commit('base', { 'a.txt': 'one\ntwo\n', 'same.txt': 'same\n' });
+      other.git('checkout', '-q', '-b', 'topic');
+      other.commit('topic change', { 'a.txt': 'one\nTWO\n' });
+      other.git('checkout', '-q', 'main');
+      const counting = new CountingGit('git');
+      const svc = new BlameService(counting);
+      await svc.blame(dir, 'a.txt', { storageDir });
+      await svc.blame(dir, 'same.txt', { storageDir });
+      expect(await svc.prefetchBranches(dir, ['a.txt', 'same.txt', 'untracked.txt'], 2, storageDir)).toBe(1); // same.txt is the same blob there
+      other.git('checkout', '-q', 'topic');
+      counting.calls = 0;
+      const b = await svc.blame(dir, 'a.txt', { storageDir });
+      expect(b.source).toBe('memory');
+      expect(b.commits[b.lineCommit[1]!]!.summary).toBe('topic change');
+      expect(counting.calls).toBe(0);
+    } finally {
+      other.cleanup();
+    }
+  });
+
+  it('noDiskCache skips the memory cache too', async () => {
+    const svc = new BlameService(new Git('git'));
+    await svc.blame(root, 'many.txt');
+    expect((await svc.blame(root, 'many.txt', { noDiskCache: true })).source).toBe('git');
+  });
+
   it('persists blame on disk and serves it to a new session', async () => {
     const storageDir = tempDir('gvx-blame-store-');
     const first = await new BlameService(new Git('git')).blame(root, 'many.txt', { storageDir });

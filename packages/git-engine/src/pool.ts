@@ -69,10 +69,11 @@ export class WorkerPool {
 
   /**
    * Same repo → same worker per lane, so each worker keeps its repo state. Index work and blame
-   * are separate lanes on different workers: a 100k-commit index load must not delay the ghost text.
+   * are separate lanes on different workers: a 100k-commit index load must not delay the ghost text
+   * (nor noticing that HEAD moved, which the ghost text waits for).
    */
   private slotFor(method: string, affinity: string): number {
-    const lane = method.startsWith('blame.') ? 1 : 0;
+    const lane = method.startsWith('blame.') || method === 'repo.head' ? 1 : 0;
     return (hash(affinity) + lane) % this.size;
   }
 
